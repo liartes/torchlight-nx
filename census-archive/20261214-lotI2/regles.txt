@@ -1,0 +1,24 @@
+# Règles de prefetch (switch/tools/prefetch_ahead.py), trouvées par switch/tools/prefetch_tune.py sur un
+# enregistrement de ce jeu. Une ligne par règle, en tête les adresses invitées.
+821C8A68 lines 0 40 440 484 136 348    # sub_821C8A58 lwz r11,4(r3) : sans elle +1.22 % des cycles
+821CE620 lines 24f 74f    # sub_821CE5E0 lwz r11,16(r11) : sans elle +0.62 % des cycles
+821C0B00 ahead -64    # sub_821C0B00 lfs f0,64(r3) : sans elle +0.55 % des cycles
+821CDEA8 lines 132 176    # sub_821CDE10 lwz r11,8(r10) : sans elle +0.49 % des cycles
+825D4158 lines 169    # sub_825D4158 lwz r3,4(r3) : sans elle +0.49 % des cycles
+82581D98 ahead 64    # sub_82581D98 lwz r10,4(r4) : sans elle +0.41 % des cycles
+82581D9C ahead 128    # sub_82581D98 lwz r11,4(r10) : sans elle +0.33 % des cycles
+821C828C lines 92 304 600 801 708 216    # sub_821C81F8 lwz r3,0(r30) : sans elle +0.32 % des cycles
+821C5F18 lines 61    # sub_821C5F18 lwz r10,4(r4) : sans elle +0.31 % des cycles
+821CCE04 lines 17    # sub_821CCDD0 lwz r9,56(r30) : sans elle +0.29 % des cycles
+821BB9F8 lines 1824 2228 2308f    # sub_821BB578 lwz r11,372(r25) : sans elle +0.24 % des cycles
+82581DA0 ahead -64    # sub_82581D98 lbz r9,21(r11) : sans elle +0.24 % des cycles
+821C2168 lines 0 40    # sub_821C2118 lwz r29,4(r30) : sans elle +0.19 % des cycles
+821E1858 ahead 256    # sub_821E1828 lwz r11,0(r3) : sans elle +0.18 % des cycles
+821A73C0 ahead 64    # sub_821A73C0 lfs f0,188(r3) : sans elle +0.17 % des cycles
+821C3754 ahead 128f    # sub_821C3730 lwz r11,0(r30) : sans elle +0.14 % des cycles
+821CCDDC ahead 128f    # sub_821CCDD0 lbz r11,73(r3) : sans elle +0.14 % des cycles
+821C8A70 ahead 256    # sub_821C8A58 lwz r10,284(r11) : sans elle +0.12 % des cycles
+821C910C ahead 64    # sub_821C9100 lwz r11,0(r5) : sans elle +0.11 % des cycles
+821CFE0C ahead 64f    # sub_821CFDF8 lwz r11,48(r5) : sans elle +0.10 % des cycles
+821B7618 ahead 192    # sub_821B7588 lwz r10,0(r3) : sans elle +0.10 % des cycles
+82581D98 lines 21    # sub_82581D98 lwz r10,4(r4) : sans elle +0.05 % des cycles

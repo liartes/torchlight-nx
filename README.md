@@ -74,7 +74,9 @@ The game uses the language of your console when it has it: French (including Can
 
 - **Achievements** unlock as on the Xbox 360 and are saved on the SD card (`torchlight/achievements/`). The
   **Achievements** entry of the main menu lists them, unlocked or not: scroll with the D-pad or the left stick,
-  close with **B**. They are not linked to any online service.
+  close with **B**. They are not linked to any online service. The port also writes their names and descriptions, read
+  from your own copy of the game, to `torchlight/achievements/names.toml`, so that
+  [PortZone](https://github.com/JohnUzoka/portzone-nx) can list them.
 - **Main menu background:** it shows the area of the character you last played, right from the start of the game:
   play a character once, and the next launches open on its area. `torchlight_menu_fond = false` in
   `torchlight.toml` turns this off (the menu then starts in town, until you return to it from a game).
@@ -101,7 +103,8 @@ goes back to normal clocks as soon as the game is running again.
 ## Reporting a problem
 
 Please give the version of the port and, after a crash, the files of `sdmc:/switch/torchlight/logs/` (in particular
-`logs/rex/rex_crash.log`).
+`logs/rex/rex_crash.log`). The log only keeps warnings and errors: for a problem other than a crash, add
+`log_level = "info"` to `torchlight.toml` (see above) and reproduce it, so that the log has the details.
 
 ## Building from source
 
@@ -159,11 +162,15 @@ This port would not exist without the work of these projects and their developer
 - [renut-nx](https://github.com/ChanseyIsTheBest/renut-nx) by ChanseyIsTheBest: its documented code generator
   improvements (return addresses, scratch registers kept in locals, simpler bit rotations) and the audit tool that
   makes the scratch registers safe.
+- [renut_nx_ultimate_base](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base) by ChanseyIsTheBest, which
+  gathers the work of many Switch ports (blur-nx, sasrt-nx, culdcept-nx, tw2de_nx and others): most of the
+  optimizations of versions 1.0.6 and 1.0.7, among them the memory prefetching and the cheaper indirect calls.
 - [torchlight-recomp](https://github.com/YaPeL/torchlight-recomp) by YaPeL: the PC port of the same game, whose
   analysis showed which off-screen scenery to skip and which of the game's Xbox Direct3D work can be left out.
 - [torchlight-rekindled](https://github.com/GreenSwampDweller/torchlight-rekindled) by GreenSwampDweller: its way
   of handing part of Ogre's per-object work to worker threads is what led this port to update the particle effects
   and the skeleton poses on several cores.
+- [fnxf_xiii](https://github.com/recomp-nx/fnxf_xiii) by masagrator: the achievement names file for PortZone.
 
 **Switch homebrew**
 

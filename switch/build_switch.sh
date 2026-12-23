@@ -38,6 +38,15 @@ PY
   fi
 fi
 
+# Règles de prefetch (switch/tools/prefetch_ahead.py, switch/torchlight_prefetch_ahead.txt) : EN PREMIER, avant toute
+# passe qui ajoute ou retire des commentaires d'instruction (une règle s'attache à une adresse comptée en
+# commentaires) et avant tout ce qui recopie le code ; idempotent. Sans fichier de règles, rien ; les instructions
+# sont actives avec -DTORCHLIGHT_PREFETCH_AHEAD=ON (défaut) et valent (void)0 avec OFF (build de comparaison B).
+python3 "$HERE/tools/prefetch_ahead.py"
+# Magasins qui ne changent rien (switch/tools/silent_stores.py, switch/torchlight_silent_stores.txt, lot I5) : marqués
+# ICI, avant les passes qui ajoutent ou retirent des lignes (la marque doit rester voisine de son magasin) ; la
+# comparaison est posée à la fin, sur le texte que les passes ont laissé. Idempotent ; sans liste, rien.
+python3 "$HERE/tools/silent_stores.py" --mark
 # Constantes de .rdata repliées (switch/tools/constantes_lecture_seule.py) : il faut la copie de l'image du jeu
 # (switch/tools/image_jeu.py, donnée dérivée du jeu, jamais versionnée) ; sans elle, étape sautée (code d'origine).
 IMAGE_JEU="$HERE/out-pc/image_jeu.bin"
@@ -87,6 +96,30 @@ python3 "$HERE/tools/lanes_registre.py"
 # Boucle du mélange des textures d'équipement de sub_822DC6B0 faite par l'hôte (switch/tools/melange_natif.py,
 # torchlight_melange de src/torchlight_donnees_natif.cpp, d'après torchlight-recomp) : idempotent.
 python3 "$HERE/tools/melange_natif.py"
+# ---- Reports cumulés de renut_nx_ultimate_base (branche renut-reports, 2026-12-15) : chaque idée réduit des
+# instructions ou des attentes à résultat identique ; gardées ensemble jusqu'à l'A/B global final (pas d'A/B par idée).
+# Couche C2 (idées 168 + hoist, 41, 93, 235/236 ; outils du lot J3a) : sur le texte final des passes précédentes.
+GEN="$HERE/generated/default"
+python3 "$HERE/tools/flush_flux.py" --gen "$GEN" --sources "$HERE/../src" "$NFSMW/sdk/src" "$NFSMW/sdk/include" \
+  --tomls "$HERE/.."   # sans --redo : avec, la preuve refaite sur le code hissé change encore 28 fichiers (non idempotent)
+python3 "$HERE/tools/flush_hissage.py" --gen "$GEN"
+python3 "$HERE/tools/pointeur_pile_64.py"
+python3 "$HERE/tools/ecriture_lr_epilogue.py"
+python3 "$HERE/tools/formes_tardives.py"
+# Couche C3 (idées 88, 86, 57 ; outils du lot J3b, en-têtes rex/ppc/float_be.h et vec_unaligned.h du SDK).
+python3 "$HERE/tools/magasins_simples.py"
+python3 "$HERE/tools/magasins_doubles.py"
+python3 "$HERE/tools/magasins_vectoriels.py"
+# Couche C6 (idées 181-185/222 : boucles d'octets huit à la fois ; macros dans l'en-tête précompilé, devant le bloc du
+# recensement) : sur le texte final des passes précédentes.
+python3 "$HERE/tools/boucles_octets.py"
+# ---- fin des reports cumulés
+# La comparaison devant les magasins marqués (switch/tools/silent_stores.py --apply, lot I5) : après toutes les passes
+# qui réécrivent ces lignes, donc ici.
+python3 "$HERE/tools/silent_stores.py" --apply
+# Recensement des défauts (switch/tools/miss_census.py) : en dernier, après toutes les étapes qui définissent une
+# macro d'accès dans l'en-tête précompilé ; sans effet hors d'une build -DTORCHLIGHT_MISS_CENSUS=ON.
+python3 "$HERE/tools/miss_census.py"
 # Mémoire du jeu sans volatile (switch/tools/memoire_non_volatile.py) : essayée le 2026-11-01, pas de gain sur la
 # console (ville ~2 % plus lente) ; étape retirée, outil gardé (à relancer en dernier, avec
 # -DTORCHLIGHT_MEMOIRE_NON_VOLATILE=ON, puis switch/tools/boucles_infinies.py sur l'ELF).

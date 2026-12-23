@@ -8,7 +8,8 @@
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-OUT="$HERE/out-joueurs"
+OUT="${OUT:-$HERE/out-joueurs}"   # OUT=switch/out-final sur le Ryzen depuis la 1.0.7 (build incrémentale)
+mkdir -p "$OUT" && OUT="$(cd "$OUT" && pwd)"
 # Ninja ne suit pas les .gcda : objets compilés avec un profil plus ancien que pgo/ supprimés (sinon seule l'édition
 # des liens est refaite, avec l'ancien profil).
 if [ -d "$ROOT/pgo" ] && [ -d "$OUT/CMakeFiles" ]; then

@@ -36,7 +36,7 @@ FUNC = re.compile(r'^DEFINE_REX_FUNC\((sub_([0-9A-F]{8}))\) \{$')
 SIMPLE = re.compile(r'^\tREX_CALL_INDIRECT_FUNC\(((?:ctx\.)?ctr\.u32)\);$')
 SITE = re.compile(r'^\tREX_CALL_INDIRECT_FUNC_AT\(0x[0-9A-F]{8}, \d+, ((?:ctx\.)?ctr\.u32)\);$')
 PROMU = re.compile(r'^\tif \(REX_PROMOTED_IS\(((?:ctx\.)?ctr\.u32), 0x[0-9A-F]{8}u\)\) \[\[likely\]\] \{ '
-                   r'REX_PROMOTED_CALL\(.*\} else \{ REX_CALL_INDIRECT_FUNC_AT\(.*\); \}$')
+                   r'REX_PROMOTED_CALL\(.*\} else \{ REX_CALL_INDIRECT_FUNC_AT(?:_COLD)?\(.*\); \}$')
 MARQUE = '// torchlight : sites d\'appels indirects (switch/tools/appels_indirects.py)'
 MACROS = MARQUE + '''
 #ifndef REX_PROMOTED_IS
@@ -47,10 +47,80 @@ MACROS = MARQUE + '''
 #endif
 #endif
 #ifndef REX_CALL_INDIRECT_FUNC_AT
-#if defined(__SWITCH__) || defined(REX_INDIRECT_CENSUS_OFF)
+#if defined(__SWITCH__) && !defined(TORCHLIGHT_SITES_PARTAGES_OFF)
+// Couche C5 (2026-12-16) : idées 244, 246 et 248 de renut_nx_ultimate_base (port 764, tools/indirect_calls.py, GPL-3.0),
+// avec le cache d'un mot par site qu'elles supposent (blur-nx, CG-08). La table de répartition tient 8 octets par
+// instruction invitée : l'entrée d'une cible est sur une ligne et presque toujours une page à elle, et sa lecture attend
+// la mémoire. Ici :
+// - chaque site garde sa première cible et sa fonction dans un mot de 64 bits (la cible en clair dans la moitié haute, la
+//   fonction en décalage de 32 bits depuis RexSiteAnchor), lu et écrit entier, donc jamais déchiré ;
+// - 246 : ce que le mot n'a pas se trouve par une fonction partagée : un seul appel par pointeur par site ;
+// - 244 : devant la table, 2 048 mots du même genre par l'adresse de la cible (rex_targets, dans le SDK) ;
+// - 248 : ce que les gardes d'un site promu laissent passer passe par une fonction, sans mot à lui (_COLD).
+// Memory::SetFunction vide tous ces mots (section rex_site_cache) après une écriture de la table, s'il en a été rempli
+// depuis. Le chemin et le résultat sont ceux de la table : exact. TORCHLIGHT_SITES_PARTAGES_OFF : l'ancien appel.
+extern "C" __attribute__((visibility("hidden"))) unsigned char g_rex_site_cache_dirty;
+extern "C" __attribute__((visibility("hidden"))) uint64_t rex_targets[2048];
+[[gnu::noinline, gnu::used]] inline void RexSiteAnchor(PPCContext& ctx, uint8_t* base) {  // (atteinte par un appel de l'adresse 0)
+  ctx.last_indirect_target = 0;
+  rex::runtime::ResolveIndirectFunction(0)(ctx, base);
+}
+[[gnu::always_inline]] static inline uint32_t rex_target_place_(uint32_t t) { return ((t >> 2) ^ (t >> 13)) & 2047u; }
+[[gnu::always_inline]] static inline PPCFunc* rex_word_function_(uint64_t word) {
+  return (PPCFunc*)((intptr_t)&RexSiteAnchor + (intptr_t)(int32_t)(uint32_t)word);
+}
+[[gnu::noinline]] inline PPCFunc* RexTargetFind(uint32_t t, PPCContext& ctx, uint8_t* base) {
+  PPCFunc* f = nullptr;
+  if ((uint32_t)(t - REX_CODE_BASE) < REX_CODE_SIZE + REX_THUNK_RESERVE_SIZE) [[likely]] f = REX_LOOKUP_FUNC(base, t);
+  if (!f) [[unlikely]] {
+    ctx.last_indirect_target = t;
+    return rex::runtime::ResolveIndirectFunction(t);
+  }
+  const intptr_t off = (intptr_t)f - (intptr_t)&RexSiteAnchor;
+  if (off == (intptr_t)(int32_t)off && t != 0) {
+    __atomic_store_n(&rex_targets[rex_target_place_(t)], (uint64_t(t) << 32) | uint32_t(int32_t(off)), __ATOMIC_RELAXED);
+    if (!__atomic_load_n(&g_rex_site_cache_dirty, __ATOMIC_RELAXED))
+      __atomic_store_n(&g_rex_site_cache_dirty, 1, __ATOMIC_RELAXED);
+  }
+  return f;
+}
+[[gnu::always_inline]] static inline PPCFunc* rex_target_function_(uint32_t t, PPCContext& ctx, uint8_t* base) {
+  const uint64_t word = __atomic_load_n(&rex_targets[rex_target_place_(t)], __ATOMIC_RELAXED);
+  if ((word >> 32) == t) [[likely]] return rex_word_function_(word);
+  return RexTargetFind(t, ctx, base);
+}
+// Un site dont le mot est celui d'une autre cible, ou encore vide : rempli une fois.
+[[gnu::noinline]] inline PPCFunc* RexSiteFind(uint64_t* slot, uint32_t t, PPCContext& ctx, uint8_t* base) {
+  PPCFunc* const f = rex_target_function_(t, ctx, base);
+  if (__atomic_load_n(slot, __ATOMIC_RELAXED) == 0) {
+    const uint64_t word = __atomic_load_n(&rex_targets[rex_target_place_(t)], __ATOMIC_RELAXED);
+    if ((word >> 32) == t) __atomic_store_n(slot, word, __ATOMIC_RELAXED);
+  }
+  return f;
+}
+// La cible est en clair dans la moitié haute d'un mot. Un mot vide se lit comme celui de la cible 0 : un appel de 0
+// atteint alors RexSiteAnchor, qui fait ce que fait l'appel de rien.
+#define REX_CALL_INDIRECT_FUNC_AT(function, site, x)                                                    \\
+  do {                                                                                                  \\
+    static uint64_t rex_site_cache_ __attribute__((section("rex_site_cache")));                         \\
+    const uint32_t rex_site_t_ = (uint32_t)(x);                                                         \\
+    const uint64_t rex_site_c_ = __atomic_load_n(&rex_site_cache_, __ATOMIC_RELAXED);                   \\
+    PPCFunc* const rex_site_f_ = (rex_site_c_ >> 32) == rex_site_t_                                     \\
+                                     ? rex_word_function_(rex_site_c_)                                  \\
+                                     : RexSiteFind(&rex_site_cache_, rex_site_t_, ctx, base);           \\
+    rex_site_f_(ctx, base);                                                                             \\
+  } while (0)
+[[gnu::noinline]] inline void RexCallTarget(PPCContext& ctx, uint8_t* base, uint32_t t) {
+  rex_target_function_(t, ctx, base)(ctx, base);
+}
+#define REX_CALL_INDIRECT_FUNC_AT_COLD(function, site, x) RexCallTarget(ctx, base, (uint32_t)(x))
+#define REX_PROMOTED_CALL(target, function) ((void)0)
+#elif defined(__SWITCH__) || defined(REX_INDIRECT_CENSUS_OFF)
 #define REX_CALL_INDIRECT_FUNC_AT(function, site, x) REX_CALL_INDIRECT_FUNC(x)
+#define REX_CALL_INDIRECT_FUNC_AT_COLD(function, site, x) REX_CALL_INDIRECT_FUNC(x)
 #define REX_PROMOTED_CALL(target, function) ((void)0)
 #else
+#define REX_CALL_INDIRECT_FUNC_AT_COLD(function, site, x) REX_CALL_INDIRECT_FUNC_AT(function, site, x)
 extern "C" unsigned char g_rex_indirect_census;
 extern "C" volatile unsigned long long g_rex_promoted_calls;
 extern "C" void RexIndirectCensus(unsigned function, unsigned site, unsigned target) noexcept;
@@ -132,7 +202,7 @@ def main():
                 for n, cible in enumerate(voulu):
                     nouveau += ('if (REX_PROMOTED_IS(%s, 0x%su)) %s{ REX_PROMOTED_CALL(0x%s, sub_%s); sub_%s(ctx, base); } '
                                 'else ' % (expr, cible, '[[likely]] ' if n == 0 else '', cible, cible, cible))
-                nouveau += '{ %s }' % marque
+                nouveau += '{ %s }' % marque.replace('REX_CALL_INDIRECT_FUNC_AT(', 'REX_CALL_INDIRECT_FUNC_AT_COLD(')   # (248)
                 cibles.update(voulu)
                 promotions += 1
                 multiples += len(voulu) > 1
@@ -166,12 +236,16 @@ def main():
                  'liste à partir d\'un relevé de ce code' % (len(absents), a.promouvoir, absents[0][0], absents[0][1]))
     pch = os.path.join(a.gen, pchs[0])
     texte = open(pch, encoding='utf-8').read()
-    if MARQUE not in texte:
-        ancre = '//=============================================================================\n// Flush Mode'
-        if ancre not in texte:
-            sys.exit('ERREUR : appels_indirects : pas de section « Flush Mode » dans %s' % pch)
-        if not a.verifier:
-            open(pch, 'w', encoding='utf-8', newline='\n').write(texte.replace(ancre, MACROS + '\n' + ancre, 1))
+    ancre = '//=============================================================================\n// Flush Mode'
+    if ancre not in texte:
+        sys.exit('ERREUR : appels_indirects : pas de section « Flush Mode » dans %s' % pch)
+    if MARQUE in texte:     # (couche C5 : le bloc d'avant est remplacé, pas gardé)
+        d = texte.index(MARQUE)
+        nouveau_pch = texte[:d] + MACROS + '\n' + texte[texte.index(ancre, d):]
+    else:
+        nouveau_pch = texte.replace(ancre, MACROS + '\n' + ancre, 1)
+    if nouveau_pch != texte and not a.verifier:
+        open(pch, 'w', encoding='utf-8', newline='\n').write(nouveau_pch)
     print('appels_indirects%s : %d sites bctrl écrits (%d promus en appel direct gardé, dont %d à deux ou trois '
           'cibles ; %d dans la liste), %d déjà comme voulu ; %d fichiers modifiés' %
           (' (vérification)' if a.verifier else '', marques, promotions, multiples, len(promus), deja, modifies))

@@ -10,6 +10,7 @@
 
 # Logs et sorties de lancement
 *.log
+/logs/
 run.txt
 
 # Sauvegardes manuelles du manifeste (remplacées par git)
@@ -22,6 +23,8 @@ run.txt
 /pgo/
 /pgo-*/
 /pilas-archive/
+# Relevés bruts du recensement des défauts de cache (les rapports et les règles restent versionnés)
+/census-archive/**/*.gz
 
 # Journaux récupérés de la console (switch/console.sh journaux) et archives
 /switch-logs/

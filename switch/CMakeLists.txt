@@ -14,7 +14,7 @@ project(torchlight LANGUAGES CXX)
 
 # Nom public du projet : torchlight-nx (portage non officiel ; menu homebrew, zip des joueurs). Version affichée par
 # le menu homebrew et nom du zip (switch/build_joueurs.sh).
-set(TORCHLIGHT_VERSION "1.0.6")
+set(TORCHLIGHT_VERSION "1.0.7")
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -114,6 +114,62 @@ option(TORCHLIGHT_RETOUR_LR "Écrire l'adresse de retour dans ctx.lr avant chaqu
 if(TORCHLIGHT_RETOUR_LR AND TARGET torchlight_recomp)
     target_compile_definitions(torchlight_recomp PRIVATE REX_LR_STORES=1)
 endif()
+# Recensement des défauts de cache (src/cpu/miss_census.h, porté de renut_nx_ultimate_base ; switch/tools/miss_census.py
+# met le bloc dans l'en-tête précompilé généré, switch/tools/miss_report.py lit logs/miss_census.txt) : chaque accès du
+# code généré passe par un modèle des caches de la Switch, compté par ligne de source. PC seulement, et ce n'est pas un
+# build de mesure de vitesse : le modèle coûte très cher (compilation et exécution).
+option(TORCHLIGHT_MISS_CENSUS "Recensement des défauts (PC) : modèle des caches sous chaque accès du code généré" OFF)
+if(TORCHLIGHT_MISS_CENSUS)
+    if(REXGLUE_PLATFORM_SWITCH)
+        message(FATAL_ERROR "TORCHLIGHT_MISS_CENSUS : build PC seulement")
+    endif()
+    if(TARGET torchlight_recomp)
+        target_compile_definitions(torchlight_recomp PRIVATE TORCHLIGHT_MISS_CENSUS)
+        # L'en-tête du census est inclus par l'en-tête précompilé du code généré (« cpu/miss_census.h »).
+        target_include_directories(torchlight_recomp PRIVATE ../src)
+    endif()
+    target_sources(torchlight PRIVATE ../src/cpu/miss_census.cpp)
+    set(TORCHLIGHT_MISS_L2_WAYS 6 CACHE STRING "Recensement : combien des 16 voies de la L2 les données du jeu ont")
+    set_source_files_properties(../src/cpu/miss_census.cpp PROPERTIES COMPILE_DEFINITIONS
+        "TORCHLIGHT_MISS_CENSUS;TORCHLIGHT_MISS_L2_WAYS=${TORCHLIGHT_MISS_L2_WAYS}")
+    message(STATUS "torchlight : TORCHLIGHT_MISS_CENSUS ON (recensement des défauts, PC)")
+endif()
+# Règles de prefetch (switch/tools/prefetch_ahead.py, switch/torchlight_prefetch_ahead.txt) : les lignes qu'un pointeur
+# chargé va demander, demandées à son chargement. ON (défaut, configuration gardée) : les 22 règles sont actives ;
+# OFF : les macros valent (void)0 (build de comparaison B). Avec le recensement, les prefetchs passent par son modèle
+# (RexMissPrefetch) : c'est ce que les règles laissent aux caches.
+option(TORCHLIGHT_PREFETCH_AHEAD "Règles de prefetch dans le code généré (switch/torchlight_prefetch_ahead.txt)" ON)
+if(TORCHLIGHT_PREFETCH_AHEAD AND TARGET torchlight_recomp)
+    target_compile_definitions(torchlight_recomp PRIVATE TORCHLIGHT_PREFETCH_AHEAD=1)
+    message(STATUS "torchlight : TORCHLIGHT_PREFETCH_AHEAD ON (règles de switch/torchlight_prefetch_ahead.txt)")
+endif()
+# Magasins qui ne changent rien (switch/tools/silent_stores.py, switch/torchlight_silent_stores.txt, lot I5) : la liste
+# du jeu, tirée de logs/miss_silent.txt d'un recensement ; chaque magasin listé compare le mot avant d'écrire, et n'écrit
+# que s'il diffère. OFF : les magasins sont faits comme avant (TORCHLIGHT_SILENT_STORES_OFF dans l'en-tête précompilé).
+option(TORCHLIGHT_SILENT_STORES "Magasins qui ne changent rien : comparés d'abord (exact, la Switch)" OFF)
+if(NOT TORCHLIGHT_SILENT_STORES AND TARGET torchlight_recomp)
+    target_compile_definitions(torchlight_recomp PRIVATE TORCHLIGHT_SILENT_STORES_OFF=1)
+endif()
+# Les lignes que les règles demandent vont dans la L2 seulement (TORCHLIGHT_PREFETCH_AHEAD_L2, la L1 de l'A57 garde
+# alors ce qu'elle a) : un essai, contre le défaut (L1 puis L2).
+option(TORCHLIGHT_PREFETCH_AHEAD_L2 "Les prefetchs des règles vont dans la L2 seulement" OFF)
+if(TORCHLIGHT_PREFETCH_AHEAD_L2 AND TARGET torchlight_recomp)
+    target_compile_definitions(torchlight_recomp PRIVATE TORCHLIGHT_PREFETCH_AHEAD_L2=1)
+endif()
+# Le recensement avec les règles (TORCHLIGHT_MISS_CENSUS_PREFETCH) : ce que les règles laissent de défauts, et
+# combien de prefetchs elles demandent (thread par thread dans logs/miss_census.txt). PC seulement, comme le census.
+option(TORCHLIGHT_MISS_CENSUS_PREFETCH "Recensement avec les règles de prefetch (PC)" OFF)
+if(TORCHLIGHT_MISS_CENSUS_PREFETCH)
+    if(NOT TORCHLIGHT_MISS_CENSUS)
+        message(FATAL_ERROR "TORCHLIGHT_MISS_CENSUS_PREFETCH : demande TORCHLIGHT_MISS_CENSUS=ON")
+    endif()
+    set(TORCHLIGHT_PREFETCH_AHEAD ON)
+    if(TARGET torchlight_recomp)
+        target_compile_definitions(torchlight_recomp PRIVATE TORCHLIGHT_PREFETCH_AHEAD=1)
+    endif()
+    message(STATUS "torchlight : TORCHLIGHT_MISS_CENSUS_PREFETCH ON (les règles passent par le modèle)")
+endif()
+
 # Vérification à l'exécution des fmadds aux entrées prouvées simples (switch/tools/fmadds_prouvees.py ; essai sur PC) :
 # chaque site prouvé contrôle ses entrées (src/torchlight_fmadds.cpp, lignes « [fmadds prouvées] » du journal).
 option(TORCHLIGHT_VERIF_SIMPLES "Vérifier les preuves de fmadds_prouvees.py à l'exécution" OFF)
@@ -123,6 +179,17 @@ if(TORCHLIGHT_VERIF_SIMPLES AND TARGET torchlight_recomp)
 endif()
 
 if(REXGLUE_PLATFORM_SWITCH)
+    # La lecture d'anticipation des règles passe par la table du gestionnaire d'exceptions (switch/tools/prefetch_ahead.py,
+    # nfsmw-nx/sdk/src/core/exception_handler_switch.cpp, lot I4) : sans elle, `list` et `via` ne suivent rien sur la
+    # console (leurs lectures rendraient toujours 0).
+    if(TORCHLIGHT_PREFETCH_AHEAD)
+        target_compile_definitions(torchlight_recomp PRIVATE TORCHLIGHT_PF_PEEK=1)
+        # Le démarrage fait lire une fois où il n'y a rien, pour vérifier le filet (switch_perf.cpp, lot I6) : avec les
+        # règles seulement, une build sans règles étant celle qu'on donne à Ryujinx (il termine le programme là).
+        if(TARGET rexglue_switch_startup)
+            target_compile_definitions(rexglue_switch_startup PRIVATE TORCHLIGHT_PF_PEEK=1)
+        endif()
+    endif()
     # -fno-math-errno sur le code du jeu (comme sa2-nx) : sans lui, chaque racine carrée (fsqrt) est suivie d'un test
     # et d'un appel de secours à sqrt() pour renseigner errno, que le code recompilé ne lit jamais (résultats
     # identiques). Mesuré (2026-10-14) : -0,3 % d'instructions dans un fichier à 12 racines carrées, 2 instructions

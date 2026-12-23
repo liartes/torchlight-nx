@@ -1,0 +1,39 @@
+encore en vie à la fin
+logs:
+total 15656
+drwxrwxr-x 2 francois francois     4096 déc.  16 08:36 instantanes
+-rw-rw-r-- 1 francois francois 11819126 déc.  16 08:36 miss_census.txt
+-rw-rw-r-- 1 francois francois  4206267 déc.  16 08:36 miss_silent.txt
+
+logs/instantanes:
+total 333556
+-rw-rw-r-- 1 francois francois  9733727 déc.  16 08:23 miss_census.128.txt
+-rw-rw-r-- 1 francois francois 10591929 déc.  16 08:24 miss_census.155.txt
+-rw-rw-r-- 1 francois francois 11397248 déc.  16 08:24 miss_census.188.txt
+-rw-rw-r-- 1 francois francois 11742660 déc.  16 08:25 miss_census.215.txt
+-rw-rw-r-- 1 francois francois 11752316 déc.  16 08:25 miss_census.247.txt
+-rw-rw-r-- 1 francois francois 11762627 déc.  16 08:26 miss_census.279.txt
+-rw-rw-r-- 1 francois francois 11777746 déc.  16 08:26 miss_census.306.txt
+-rw-rw-r-- 1 francois francois 11782549 déc.  16 08:27 miss_census.338.txt
+-rw-rw-r-- 1 francois francois 11785159 déc.  16 08:27 miss_census.365.txt
+-rw-rw-r-- 1 francois francois  7929523 déc.  16 08:22 miss_census.37.txt
+-rw-rw-r-- 1 francois francois 11787724 déc.  16 08:28 miss_census.397.txt
+-rw-rw-r-- 1 francois francois 11789688 déc.  16 08:28 miss_census.424.txt
+-rw-rw-r-- 1 francois francois 11790744 déc.  16 08:29 miss_census.456.txt
+-rw-rw-r-- 1 francois francois 11792681 déc.  16 08:29 miss_census.488.txt
+-rw-rw-r-- 1 francois francois 11794598 déc.  16 08:30 miss_census.515.txt
+-rw-rw-r-- 1 francois francois 11795674 déc.  16 08:30 miss_census.547.txt
+-rw-rw-r-- 1 francois francois 11798338 déc.  16 08:31 miss_census.574.txt
+-rw-rw-r-- 1 francois francois 11800660 déc.  16 08:31 miss_census.606.txt
+-rw-rw-r-- 1 francois francois 11802355 déc.  16 08:32 miss_census.638.txt
+-rw-rw-r-- 1 francois francois  9334005 déc.  16 08:22 miss_census.64.txt
+-rw-rw-r-- 1 francois francois 11806990 déc.  16 08:32 miss_census.665.txt
+-rw-rw-r-- 1 francois francois 11809145 déc.  16 08:33 miss_census.697.txt
+-rw-rw-r-- 1 francois francois 11810731 déc.  16 08:33 miss_census.724.txt
+-rw-rw-r-- 1 francois francois 11812601 déc.  16 08:34 miss_census.756.txt
+-rw-rw-r-- 1 francois francois 11814145 déc.  16 08:34 miss_census.788.txt
+-rw-rw-r-- 1 francois francois 11815053 déc.  16 08:35 miss_census.815.txt
+-rw-rw-r-- 1 francois francois 11816827 déc.  16 08:35 miss_census.847.txt
+-rw-rw-r-- 1 francois francois 11817677 déc.  16 08:36 miss_census.874.txt
+-rw-rw-r-- 1 francois francois 11819126 déc.  16 08:36 miss_census.906.txt
+-rw-rw-r-- 1 francois francois  9437870 déc.  16 08:23 miss_census.96.txt

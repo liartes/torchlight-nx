@@ -1,3 +1,28 @@
+diff --git a/sdk/CMakeLists.txt b/sdk/CMakeLists.txt
+index c460dd3..6eb9c95 100644
+--- a/sdk/CMakeLists.txt
++++ b/sdk/CMakeLists.txt
+@@ -241,9 +241,17 @@ configure_file(
+ )
+ 
+ # Output directories (multi-config appends /<Config>/ automatically)
+-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${REXGLUE_ROOT}/out/${REX_PLATFORM}")
+-set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${REXGLUE_ROOT}/out/${REX_PLATFORM}")
+-set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${REXGLUE_ROOT}/out/${REX_PLATFORM}")
++# torchlight (2026-12-16) : REXGLUE_OUT_DIR, un autre dossier pour une build qui ne doit pas remplacer les bibliothèques
++# d'une autre (deux builds PC partageaient out/linux-amd64). Vide : comme avant.
++set(REXGLUE_OUT_DIR "" CACHE PATH "torchlight : dossier de sortie des bibliothèques du SDK (vide : out/<plateforme>)")
++if(REXGLUE_OUT_DIR)
++    set(_rex_out "${REXGLUE_OUT_DIR}")
++else()
++    set(_rex_out "${REXGLUE_ROOT}/out/${REX_PLATFORM}")
++endif()
++set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${_rex_out}")
++set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${_rex_out}")
++set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${_rex_out}")
+ 
+ # Sanitizer support for debugging memory corruption and undefined behavior
+ if(REXGLUE_ENABLE_SANITIZERS)
 diff --git a/sdk/include/rex/codegen/config.h b/sdk/include/rex/codegen/config.h
 index 8200139..81cb652 100644
 --- a/sdk/include/rex/codegen/config.h
@@ -12,6 +37,26 @@ index 8200139..81cb652 100644
    std::vector<uint32_t> exceptionHandlerFuncHints;  ///< Additional exception handler addresses
  
    /**
+diff --git a/sdk/include/rex/filesystem/devices/host_path_entry.h b/sdk/include/rex/filesystem/devices/host_path_entry.h
+index 4766051..ebe0ebb 100644
+--- a/sdk/include/rex/filesystem/devices/host_path_entry.h
++++ b/sdk/include/rex/filesystem/devices/host_path_entry.h
+@@ -32,6 +32,15 @@ class HostPathEntry : public Entry {
+ 
+   const std::filesystem::path& host_path() const { return host_path_; }
+ 
++  /*
++   * Lot D (port 218, d'après culdcept-nx) : descripteur d'un fichier en lecture seule gardé ouvert après la
++   * fermeture par le jeu (Park), repris au prochain ouvert (TakeParked). Un descripteur n'a pas d'état de position
++   * ici (lectures par pread) : le réutilisé rend exactement les mêmes octets qu'un neuf. Park referme le
++   * descripteur quand la clé filesystem_keep_open est coupée.
++   */
++  std::unique_ptr<rex::filesystem::FileHandle> TakeParked();
++  void Park(std::unique_ptr<rex::filesystem::FileHandle> handle);
++
+   /*
+    * "All the children of this directory are already known."
+    *
 diff --git a/sdk/include/rex/filesystem/devices/host_path_file.h b/sdk/include/rex/filesystem/devices/host_path_file.h
 index 5a6120e..59accdd 100644
 --- a/sdk/include/rex/filesystem/devices/host_path_file.h
@@ -59,7 +104,7 @@ index da8e432..53eb878 100644
    // Some titles submit writes beyond the emulated register file range in PM4
    // packets. Preserve these values so dependent packet logic can still observe
 diff --git a/sdk/include/rex/ppc/context.h b/sdk/include/rex/ppc/context.h
-index 0ede542..c7467fd 100644
+index 0ede542..7d0693b 100644
 --- a/sdk/include/rex/ppc/context.h
 +++ b/sdk/include/rex/ppc/context.h
 @@ -174,6 +174,12 @@ struct FPSCRRegister {
@@ -75,6 +120,17 @@ index 0ede542..c7467fd 100644
      setcsr(csr);
    }
  
+@@ -440,6 +446,10 @@ struct alignas(0x40) PPCContext {
+   PPCVRegister v126;
+   PPCVRegister v127;
+ 
++  // torchlight (2026-12-16, C4 ; port 779 de renut_nx_ultimate_base, rex/trail.h) : où va la prochaine entrée de la traîne
++  // de ce thread, ou null. Écrit par le code généré (REX_PF_TRAIL) et par le thread auxiliaire.
++  uint32_t* trail = nullptr;
++
+   //--- Non-volatile register save/restore --------
+   // Layout: r14-r31 (144) | f14-f31 (144) | v14-v31 (288) | v64-v127 (1024)
+   //       | cr2-cr4 (12) | fpscr (4).  Total: 1616 bytes.
 diff --git a/sdk/include/rex/system/xmemory.h b/sdk/include/rex/system/xmemory.h
 index 0c39a42..9370463 100644
 --- a/sdk/include/rex/system/xmemory.h
@@ -333,6 +389,158 @@ index 5da54a0..a9fc6f7 100644
    MergeBool(cfg.generateExceptionHandlers, toml["generate_exception_handlers"].value_or(false),
              hasBool("generate_exception_handlers"), "generate_exception_handlers");
    if (hasBool("is_dll")) {
+diff --git a/sdk/src/core/CMakeLists.txt b/sdk/src/core/CMakeLists.txt
+index 10cb9f1..9fa1f0c 100644
+--- a/sdk/src/core/CMakeLists.txt
++++ b/sdk/src/core/CMakeLists.txt
+@@ -19,6 +19,7 @@ add_library(rexcore OBJECT
+     string_buffer.cpp
+     threading.cpp
+     timer_queue.cpp
++    trail.cpp  # torchlight (C4, port 779 de renut_nx_ultimate_base) : le thread auxiliaire de la traîne
+     utf8.cpp
+     vec128.cpp
+ )
+diff --git a/sdk/src/core/exception_handler_switch.cpp b/sdk/src/core/exception_handler_switch.cpp
+index acc47d0..1f65f6e 100644
+--- a/sdk/src/core/exception_handler_switch.cpp
++++ b/sdk/src/core/exception_handler_switch.cpp
+@@ -341,7 +341,13 @@ __asm__(".text\n"
+  * abort() and exit() use it too, see switch_crash_hooks.c. That is why ctx can be null: then there
+  * are no registers, only the stack from 'stack'.
+  */
+-extern "C" void _start(void);
++/*
++ * _start est declare en variable, pas en fonction : avec le LTO, lto1 refuse de
++ * lier une fonction et une variable de meme nom (constate par sasrt-nx : echec
++ * de lien). Seule l'adresse compte ici ; le symbole reste celui du point
++ * d'entree de libnx.
++ */
++extern "C" char _start;
+ 
+ namespace {
+ 
+@@ -505,6 +511,11 @@ extern "C" void RexSwitchCrashLog(const char* reason, const ThreadExceptionDump*
+   busy.clear();
+ }
+ 
++// La table des lectures faites par une adresse devinée (SkipSpeculativeLoad ci-dessous) : le lieur donne ses bornes à
++// une section de ce nom (switch/tools/prefetch_ahead.py, rex_pf_peek_ de l'en-tête précompilé du code généré).
++extern "C" __attribute__((weak, visibility("hidden"))) const int32_t __start_rex_spec_load[];
++extern "C" __attribute__((weak, visibility("hidden"))) const int32_t __stop_rex_spec_load[];
++
+ namespace rex::arch {
+ 
+ static_assert(sizeof(vec128_t) == 16, "vec128_t ya no mide 16 bytes");
+@@ -603,6 +614,47 @@ void WriteBack(const Exception& ex, const HostThreadContext& tc, ThreadException
+   ctx->pstate = static_cast<u32>(tc.pstate);
+ }
+ 
++/*
++ * torchlight (2026-12-14, lot I4 ; d'après renut_nx_ultimate_base) : les lectures du prédicteur de mémoire
++ * (switch/tools/prefetch_ahead.py, rex_pf_peek_ de l'en-tête précompilé). Chacune a sa place dans la table
++ * rex_spec_load, et une qui faillit rend 0 sans rien valider : l'adresse était une devinée. Sans ce filet, une lecture
++ * devinée fautive tue le jeu (build B7 du base, fini en deux minutes).
++ *
++ * Un défaut est un passage par le noyau, quelques milliers de cycles, et ils ne sont pas rares : 1 000 à 4 000 par
++ * seconde dans le base (des dernières entrées d'une liste, toujours les mêmes). Une page qui est là et seulement
++ * absente de cette vue est donc mappée par RexGmFaultIn et le chargement est refait, sans défaut la fois suivante ;
++ * les défauts sont comptés par site (RexSpecLoadReport), pour voir quelles règles devinent mal.
++ */
++struct SpecFaults {
++  std::atomic<uint32_t> skipped{0}, mapped{0};
++  uint32_t last = 0, before = 0;  // adresses invitées, les deux dernières
++};
++SpecFaults g_spec_faults[256];
++
++bool SkipSpeculativeLoad(ThreadExceptionDump* ctx) {
++  const int32_t* const first = __start_rex_spec_load;
++  const int32_t* const last = __stop_rex_spec_load;
++  if (!first) return false;
++  for (const int32_t* e = first; e < last; ++e) {
++    if (reinterpret_cast<uint64_t>(e) + uint64_t(int64_t(*e)) != ctx->pc.x) continue;
++    SpecFaults& n = g_spec_faults[std::min<ptrdiff_t>(e - first, 255)];
++    n.before = n.last;
++    n.last = uint32_t(ctx->far.x - reinterpret_cast<uint64_t>(RexGmBase()));
++    if (InGuestWindow(ctx->far.x) && RexGmFaultIn(ctx->far.x)) {
++      n.mapped.fetch_add(1, std::memory_order_relaxed);
++      return true;  // le chargement est refait
++    }
++    n.skipped.fetch_add(1, std::memory_order_relaxed);
++    const uint32_t insn = *reinterpret_cast<const uint32_t*>(ctx->pc.x);  // ldr wT, [...]
++    if (const uint32_t t = insn & 31; t < 29) ctx->cpu_gprs[t].x = 0;
++    else if (t == 29) ctx->fp.x = 0;
++    else if (t == 30) ctx->lr.x = 0;
++    ctx->pc.x += 4;
++    return true;
++  }
++  return false;
++}
++
+ [[noreturn]] void HandleSwitchException(ThreadExceptionDump* ctx) {
+   const uint64_t pc = ctx->pc.x;
+   const uint64_t far = ctx->far.x;
+@@ -612,6 +664,11 @@ void WriteBack(const Exception& ex, const HostThreadContext& tc, ThreadException
+   const bool is_write = data_abort && ((esr >> 6) & 1);
+   const bool in_window = data_abort && InGuestWindow(far);
+ 
++  // Une lecture d'anticipation qui faillit ne tue pas le jeu : elle rend 0 et le programme continue (lot I4).
++  if (data_abort && !is_write && SkipSpeculativeLoad(ctx)) {
++    RexResumeFromException(ctx);
++  }
++
+   /*
+    * The hot path, from five locks down to two
+    *
+@@ -759,6 +816,48 @@ void WriteBack(const Exception& ex, const HostThreadContext& tc, ThreadException
+ 
+ }  // namespace
+ 
++// Les défauts des lectures d'anticipation depuis le dernier appel, les plus nombreux d'abord, une ligne chacun.
++extern "C" void RexSpecLoadReport(FILE* f) {
++  static uint32_t seen[256][2];
++  const int32_t* const first = __start_rex_spec_load;
++  if (!first) return;
++  const size_t n = std::min<size_t>(size_t(__stop_rex_spec_load - first), 256);
++  uint32_t all = 0, mapped = 0, now[256][2];
++  for (size_t i = 0; i < n; ++i) {
++    const uint32_t s = g_spec_faults[i].skipped.load(std::memory_order_relaxed), m = g_spec_faults[i].mapped.load(std::memory_order_relaxed);
++    now[i][0] = s - seen[i][0];
++    now[i][1] = m - seen[i][1];
++    seen[i][0] = s;
++    seen[i][1] = m;
++    all += now[i][0];
++    mapped += now[i][1];
++  }
++  std::fprintf(f, "     lectures d'anticipation (%zu dans le programme) : %u impossibles, %u ont mappé une page\n", n, all, mapped);
++  for (int k = 0; k < 6; ++k) {
++    size_t top = 0;
++    for (size_t i = 1; i < n; ++i)
++      if (now[i][0] > now[top][0]) top = i;
++    if (!now[top][0]) break;
++    std::fprintf(f, "       pc image+0x%llx : %u, à l'invité %08X, %08X\n",
++                 (unsigned long long)(reinterpret_cast<uint64_t>(first + top) + uint64_t(int64_t(first[top])) - reinterpret_cast<uint64_t>(&_start)), now[top][0],
++                 g_spec_faults[top].last, g_spec_faults[top].before);
++    now[top][0] = 0;
++  }
++}
++
++// Une telle lecture là où il n'y a rien (derrière la fin de la dernière vue physique), pour le journal au démarrage :
++// 0, ou le programme est parti et le rapport de plantage dit où. Le seul endroit où la sortie du gestionnaire est prise
++// exprès.
++extern "C" uint32_t RexSpecLoadSelfTest(void) {
++  if (!RexGmBase()) return 0xFFFFFFFFu;
++  uint32_t v = 0xFFFFFFFFu;
++  __asm__ __volatile__(
++      "1:\tldr %w0, [%1]\n\t.pushsection rex_spec_load, \"a\", %%progbits\n\t.balign 4\n\t.word 1b - .\n\t.popsection"
++      : "=r"(v)
++      : "r"(reinterpret_cast<const uint8_t*>(RexGmBase()) + 0xFFE00000u));
++  return v;
++}
++
+ void ExceptionHandler::Install(Handler fn, void* data) {
+   // There is nothing to install in the system: __libnx_exception_handler exists
+   // once linked. This only records the handler.
 diff --git a/sdk/src/core/guest_memory_switch.cpp b/sdk/src/core/guest_memory_switch.cpp
 index 34cd4ed..ce2db6a 100644
 --- a/sdk/src/core/guest_memory_switch.cpp
@@ -832,11 +1040,197 @@ index da1643f..a13f00c 100644
      return nullptr;
    }
  
+diff --git a/sdk/src/core/threading_posix.cpp b/sdk/src/core/threading_posix.cpp
+index 5d26022..51f1073 100644
+--- a/sdk/src/core/threading_posix.cpp
++++ b/sdk/src/core/threading_posix.cpp
+@@ -46,6 +46,12 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
+ #include <rex/logging.h>
+ #include <rex/thread/timer_queue.h>
+ 
++#if defined(__SWITCH__)
++#include <rex/cvar.h>
++
++#include "address_event_core.h"  // lot C (port 65)
++#endif
++
+ #include <sched.h>
+ 
+ #if REX_PLATFORM_ANDROID
+@@ -285,6 +291,17 @@ static sem_t* RexCreateAnonymousSemaphore() {
+ }
+ #endif  // __APPLE__
+ 
++#if defined(__SWITCH__)
++// Lot C du plan renut (port 65) : les threads bloquées sur un événement dorment sur une adresse au lieu de la
++// variable de condition du mutex de l'événement. Voir address_event_core.h pour le pourquoi et la sémantique.
++// false : la variable de condition, comme avant (A/B, et repli si un blocage est soupçonné).
++REXCVAR_DEFINE_BOOL(thread_event_address_wait, true, "Threading",
++                    "Switch : une thread bloquée sur un événement dort sur une adresse (svcWaitForAddress) au lieu "
++                    "de la variable de condition du mutex de l'événement ; la réveiller ne lui donne donc plus le "
++                    "mutex avant qu'elle ne tourne. false : variable de condition, comme avant")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++#endif
++
+ class PosixConditionBase {
+  public:
+   PosixConditionBase() {
+@@ -305,7 +322,8 @@ class PosixConditionBase {
+   virtual ~PosixConditionBase() = default;
+   virtual bool Signal() = 0;
+ 
+-  WaitResult Wait(std::chrono::milliseconds timeout) {
++  // virtuelle : l'événement la remplace par l'attente sur adresse (lot C, port 65).
++  virtual WaitResult Wait(std::chrono::milliseconds timeout) {
+     bool executed;
+     auto predicate = [this] { return this->signaled(); };
+ #if defined(__SWITCH__)
+@@ -512,6 +530,22 @@ class PosixCondition<Event> : public PosixConditionBase {
+   virtual ~PosixCondition() = default;
+ 
+   bool Signal() override {
++#if defined(__SWITCH__)
++    // Lot C (port 65) : les threads bloquées dorment sur le mot de address_ ; un Set à réinitialisation
++    // automatique qui en trouve une bloquée la libère (crédit) et laisse l'événement non signalé, un Set
++    // manuel les libère toutes. Le réveil se fait après avoir relâché le mutex.
++    if (AddressWaitOn()) {
++      int32_t wake;
++      {
++        auto lock = std::unique_lock<std::mutex>(mutex_);
++        wake = address_.SetLocked(manual_reset_, signal_);
++      }
++      if (wake) {
++        address_.Wake(wake);
++      }
++      return true;
++    }
++#endif
+     auto lock = std::unique_lock<std::mutex>(mutex_);
+     signal_ = true;
+     cond_.notify_all();
+@@ -523,6 +557,49 @@ class PosixCondition<Event> : public PosixConditionBase {
+     signal_ = false;
+   }
+ 
++#if defined(__SWITCH__)
++  // Lot C (port 65) : la partie bloquée sur address_ (address_event_core.h).
++  WaitResult Wait(std::chrono::milliseconds timeout) override {
++    if (!AddressWaitOn()) {
++      return PosixConditionBase::Wait(timeout);
++    }
++    const bool infinite = timeout == std::chrono::milliseconds::max();
++    const auto deadline = infinite ? std::chrono::steady_clock::time_point::max()
++                                   : std::chrono::steady_clock::now() + timeout;
++    std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
++    if (infinite) {
++      lock.lock();
++    } else {
++      // L'acquisition du verrou compte dans le délai, comme dans la version d'origine.
++      while (!lock.try_lock()) {
++        const auto now = std::chrono::steady_clock::now();
++        if (now >= deadline) {
++          return WaitResult::kTimeout;
++        }
++        const auto remaining = std::chrono::ceil<std::chrono::microseconds>(deadline - now);
++        std::this_thread::sleep_for(std::min(remaining, std::chrono::microseconds(100)));
++      }
++    }
++    if (signal_) {
++      post_execution();
++      return WaitResult::kSuccess;
++    }
++    if (!infinite && std::chrono::steady_clock::now() >= deadline) {
++      return WaitResult::kTimeout;
++    }
++    constexpr int64_t kSafetyNs = 100'000'000;  // revérification toutes les 100 ms sans réveil (filet)
++    switch (address_.Block(lock, signal_, infinite, deadline, kSafetyNs)) {
++      case detail::AddressWaitResult::kSignaled:
++        post_execution();
++        return WaitResult::kSuccess;
++      case detail::AddressWaitResult::kGranted:
++        return WaitResult::kSuccess;
++      default:
++        return WaitResult::kTimeout;
++    }
++  }
++#endif
++
+  private:
+   inline bool signaled() const override { return signal_; }
+   inline void post_execution() override {
+@@ -530,6 +607,21 @@ class PosixCondition<Event> : public PosixConditionBase {
+       signal_ = false;
+     }
+   }
++#if defined(__SWITCH__)
++  static bool AddressWaitOn() {
++    static const bool on = REXCVAR_GET(thread_event_address_wait);
++    return on;
++  }
++  struct HorizonArbiter {  // threading_switch.cpp : ce fichier n'introduit pas les noms de libnx
++    static bool WaitIfEqual(std::atomic<uint32_t>* word, uint32_t value, int64_t ns) {
++      return RexSwitchWaitIfEqual(reinterpret_cast<volatile uint32_t*>(word), value, ns);
++    }
++    static void Wake(std::atomic<uint32_t>* word, int32_t count) {
++      RexSwitchWakeAddress(reinterpret_cast<volatile uint32_t*>(word), count);
++    }
++  };
++  detail::AddressEventCore<HorizonArbiter> address_;
++#endif
+   bool signal_;
+   const bool manual_reset_;
+ };
+diff --git a/sdk/src/core/threading_switch.cpp b/sdk/src/core/threading_switch.cpp
+index 9743cbc..f30e360 100644
+--- a/sdk/src/core/threading_switch.cpp
++++ b/sdk/src/core/threading_switch.cpp
+@@ -331,6 +331,22 @@ bool RexSwitchPinCurrentThreadToCore(int core) {
+  */
+ int RexSwitchCurrentCore(void) { return int(svcGetCurrentProcessorNumber()); }
+ 
++/*
++ * Lot C (port 65 de renut_nx_ultimate_base, repris de sasrt-nx) : attente sur adresse.
++ *
++ * svcWaitForAddress rend KERNELRESULT(TimedOut) à l'expiration ; tout autre résultat vaut réveil (une valeur
++ * différente de celle attendue, ou un svcSignalToAddress). Le mot est un uint32_t aligné, comme l'exige le noyau.
++ */
++bool RexSwitchWaitIfEqual(volatile uint32_t* word, uint32_t value, int64_t ns) {
++  const Result rc =
++      svcWaitForAddress((void*)word, ArbitrationType_WaitIfEqual, (s64)(s32)value, ns);
++  return R_VALUE(rc) != KERNELRESULT(TimedOut);
++}
++
++void RexSwitchWakeAddress(volatile uint32_t* word, int32_t count) {
++  svcSignalToAddress((void*)word, SignalType_Signal, 0, count);
++}
++
+ }  // extern "C"
+ 
+ #endif  /* REX_PLATFORM_SWITCH */
+diff --git a/sdk/src/core/threading_switch.h b/sdk/src/core/threading_switch.h
+index 9560d3d..ebb4b31 100644
+--- a/sdk/src/core/threading_switch.h
++++ b/sdk/src/core/threading_switch.h
+@@ -169,6 +169,14 @@ bool RexSwitchPinCurrentThreadToCore(int core);
+ /* Which core the calling thread is running on right now. It can only be asked about oneself. */
+ int RexSwitchCurrentCore(void);
+ 
++/*
++ * Lot C (port 65 de renut_nx_ultimate_base) : attente et réveil sur une adresse de 32 bits.
++ * WaitIfEqual : svcWaitForAddress (attend tant que *word == value, au plus ns ; faux si le délai expire).
++ * WakeAddress : svcSignalToAddress (réveille jusqu'à count threads dormant sur word).
++ */
++bool RexSwitchWaitIfEqual(volatile uint32_t* word, uint32_t value, int64_t ns);
++void RexSwitchWakeAddress(volatile uint32_t* word, int32_t count);
++
+ #ifdef __cplusplus
+ }
+ #endif
 diff --git a/sdk/src/filesystem/devices/host_path_entry.cpp b/sdk/src/filesystem/devices/host_path_entry.cpp
-index 8b903f0..7f21f78 100644
+index 8b903f0..7633629 100644
 --- a/sdk/src/filesystem/devices/host_path_entry.cpp
 +++ b/sdk/src/filesystem/devices/host_path_entry.cpp
-@@ -9,6 +9,7 @@
+@@ -9,9 +9,17 @@
   * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
   */
  
@@ -844,7 +1238,186 @@ index 8b903f0..7f21f78 100644
  #include <rex/filesystem/devices/host_path_entry.h>
  #include <rex/filesystem/devices/host_path_file.h>
  
-@@ -138,6 +139,36 @@ bool HostPathEntry::DeleteEntryInternal(Entry* entry) {
++#include <algorithm>
++#include <atomic>
++#include <iterator>
++#include <list>
++#include <mutex>
++
++#include <rex/cvar.h>
+ #include <rex/filesystem.h>
+ #include <rex/filesystem/device.h>
+ #include <rex/filesystem/devices/host_path_device.h>
+@@ -22,11 +30,132 @@
+ 
+ namespace rex::filesystem {
+ 
++/*
++ * Lot D du plan renut (port 218, d'après culdcept-nx) : garder ouverts les descripteurs des fichiers de jeu en
++ * lecture seule après leur fermeture par le jeu, et les réutiliser au prochain ouvert.
++ *
++ * Sur Horizon chaque ouvert coûte un _fsFsOpenCommon, un fsFsGetFileTimeStampRaw et chaque fermeture un
++ * _fsObjectClose : 4-5 ms en moyenne chez Culdcept, et 18 % de ses images lentes. Torchlight relit ses données
++ * par petits morceaux et rouvre des fichiers à chaque changement de zone. Un descripteur n'a pas d'état de
++ * position ici (les lectures passent par pread), donc un descripteur réutilisé rend exactement les mêmes octets
++ * qu'un neuf. Seuls les ouverts en lecture d'un fichier en lecture seule sont gardés : jamais une sauvegarde ni
++ * un profil, dont les octets changent.
++ */
++REXCVAR_DEFINE_BOOL(filesystem_keep_open, true, "Filesystem",
++                    "Garder les descripteurs des fichiers de jeu en lecture seule après leur fermeture par le jeu "
++                    "et les réutiliser au prochain ouvert (aucun ouvert, horodatage ni fermeture demandés au "
++                    "système).")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_INT32(filesystem_keep_open_max, 32, "Filesystem",
++                     "Nombre maximal de descripteurs fermés gardés ouverts (le plus ancien est fermé au-delà).")
++    .range(0, 4096)
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++
++namespace {
++
++struct ParkedHandle {
++  const HostPathEntry* entry;
++  std::unique_ptr<FileHandle> handle;
++};
++
++// Jamais détruit : un périphérique démonté pendant les destructeurs statiques le retrouve encore.
++struct Parked {
++  std::mutex mutex;
++  std::list<ParkedHandle> list;  // le plus récent en tête
++};
++Parked& P() {
++  static Parked* p = new Parked();
++  return *p;
++}
++
++std::atomic<uint64_t> g_keep_reused{0};
++std::atomic<uint64_t> g_keep_parked{0};
++std::atomic<uint64_t> g_keep_evicted{0};
++std::atomic<uint64_t> g_keep_retries{0};
++
++bool WantsWrite(uint32_t access) {
++  return (access & (FileAccess::kGenericWrite | FileAccess::kFileWriteData |
++                    FileAccess::kFileAppendData | FileAccess::kGenericAll)) != 0;
++}
++
++// Ferme tous les descripteurs parqués ; renvoie combien il y en avait.
++size_t DropAllParked() {
++  std::list<ParkedHandle> all;  // fermés après avoir relâché le verrou
++  {
++    std::lock_guard lock(P().mutex);
++    all.swap(P().list);
++  }
++  return all.size();
++}
++
++// Une ligne tous les 4096 parcs : de quoi vérifier que le parcage sert, sans remplir la carte SD.
++void MaybeLog() {
++  const uint64_t parked = g_keep_parked.load(std::memory_order_relaxed);
++  if (!parked || parked % 4096 != 0) {
++    return;
++  }
++  size_t live;
++  {
++    std::lock_guard lock(P().mutex);
++    live = P().list.size();
++  }
++  REXFS_INFO("[io] keep-open : {} ouverts réutilisés, {} parqués, {} expulsés, {} en attente ; {} vivants",
++             g_keep_reused.load(std::memory_order_relaxed), parked,
++             g_keep_evicted.load(std::memory_order_relaxed),
++             g_keep_retries.load(std::memory_order_relaxed), live);
++}
++
++}  // namespace
++
++std::unique_ptr<FileHandle> HostPathEntry::TakeParked() {
++  std::lock_guard lock(P().mutex);
++  for (auto it = P().list.begin(); it != P().list.end(); ++it) {
++    if (it->entry == this) {
++      auto handle = std::move(it->handle);
++      P().list.erase(it);
++      g_keep_reused.fetch_add(1, std::memory_order_relaxed);
++      MaybeLog();
++      return handle;
++    }
++  }
++  return nullptr;
++}
++
++void HostPathEntry::Park(std::unique_ptr<FileHandle> handle) {
++  static const bool keep = REXCVAR_GET(filesystem_keep_open);
++  static const size_t keep_max = size_t(std::max(0, int(REXCVAR_GET(filesystem_keep_open_max))));
++  if (!handle || !keep || !keep_max) {
++    return;  // fermé ici
++  }
++  std::unique_ptr<FileHandle> evicted;  // fermé après avoir relâché le verrou (déclaré d'abord, détruit en dernier)
++  {
++    std::lock_guard lock(P().mutex);
++    P().list.push_front(ParkedHandle{this, std::move(handle)});
++    if (P().list.size() > keep_max) {
++      evicted = std::move(P().list.back().handle);
++      P().list.pop_back();
++      g_keep_evicted.fetch_add(1, std::memory_order_relaxed);
++    }
++  }
++  g_keep_parked.fetch_add(1, std::memory_order_relaxed);
++  MaybeLog();
++}
++
+ HostPathEntry::HostPathEntry(Device* device, Entry* parent, const std::string_view path,
+                              const std::filesystem::path& host_path)
+     : Entry(device, parent, path), host_path_(host_path) {}
+ 
+-HostPathEntry::~HostPathEntry() = default;
++HostPathEntry::~HostPathEntry() {
++  std::list<ParkedHandle> mine;  // fermés après avoir relâché le verrou (déclaré d'abord, détruit en dernier)
++  std::lock_guard lock(P().mutex);
++  for (auto it = P().list.begin(); it != P().list.end();) {
++    auto next = std::next(it);
++    if (it->entry == this) {
++      mine.splice(mine.end(), P().list, it);
++    }
++    it = next;
++  }
++}
+ 
+ HostPathEntry* HostPathEntry::Create(Device* device, Entry* parent,
+                                      const std::filesystem::path& full_path,
+@@ -75,8 +204,32 @@ X_STATUS HostPathEntry::Open(uint32_t desired_access, File** out_file) {
+     return X_STATUS_SUCCESS;
+   }
+ 
+-  auto file_handle = rex::filesystem::FileHandle::OpenExisting(
+-      host_path_, desired_access, static_cast<HostPathDevice*>(device_)->allow_share_delete());
++  // Lot D (port 218) : un descripteur parqué par un ouvert précédent du même fichier (lecture seule seulement).
++  std::unique_ptr<rex::filesystem::FileHandle> file_handle;
++  if (is_read_only() && !WantsWrite(desired_access)) {
++    file_handle = TakeParked();
++    if (file_handle) {
++      *out_file = new HostPathFile(desired_access, this, std::move(file_handle));
++      return X_STATUS_SUCCESS;
++    }
++  }
++  if (!file_handle) {
++    file_handle = rex::filesystem::FileHandle::OpenExisting(
++        host_path_, desired_access, static_cast<HostPathDevice*>(device_)->allow_share_delete());
++  }
++  // Un ouvert qui échoue alors que des descripteurs sont parqués les rend tous et réessaie une fois : les parqués
++  // ne doivent jamais prendre la place d'un ouvert réel (sauvegarde, fichier du jeu).
++  if (!file_handle) {
++    if (const size_t dropped = DropAllParked()) {
++      file_handle = rex::filesystem::FileHandle::OpenExisting(
++          host_path_, desired_access, static_cast<HostPathDevice*>(device_)->allow_share_delete());
++      if (g_keep_retries.fetch_add(1, std::memory_order_relaxed) < 20) {
++        REXFS_WARN("[io] keep-open : ouvert de '{}' en échec avec {} descripteurs parqués ; tous fermés, "
++                   "nouvel essai : {}",
++                   rex::path_to_utf8(host_path_), dropped, file_handle ? "ouvert" : "encore en échec");
++      }
++    }
++  }
+   if (!file_handle) {
+     // TODO(benvanik): pick correct response.
+     return X_STATUS_NO_SUCH_FILE;
+@@ -138,6 +291,36 @@ bool HostPathEntry::DeleteEntryInternal(Entry* entry) {
    }
  }
  
@@ -881,7 +1454,7 @@ index 8b903f0..7f21f78 100644
  X_STATUS HostPathEntry::RenameEntryInternal(const std::vector<std::string_view>& path_parts) {
    auto new_host_path = static_cast<HostPathDevice*>(device_)->host_path();
    for (const auto& path_part : path_parts) {
-@@ -146,7 +177,7 @@ X_STATUS HostPathEntry::RenameEntryInternal(const std::vector<std::string_view>&
+@@ -146,7 +329,7 @@ X_STATUS HostPathEntry::RenameEntryInternal(const std::vector<std::string_view>&
  
    std::error_code ec;
    std::filesystem::rename(host_path_, new_host_path, ec);
@@ -891,7 +1464,7 @@ index 8b903f0..7f21f78 100644
                  rex::path_to_utf8(host_path_), rex::path_to_utf8(new_host_path), ec.message());
      return X_STATUS_ACCESS_DENIED;
 diff --git a/sdk/src/filesystem/devices/host_path_file.cpp b/sdk/src/filesystem/devices/host_path_file.cpp
-index 15e12ce..b0d989e 100644
+index 15e12ce..4a32fd9 100644
 --- a/sdk/src/filesystem/devices/host_path_file.cpp
 +++ b/sdk/src/filesystem/devices/host_path_file.cpp
 @@ -9,22 +9,33 @@
@@ -1355,11 +1928,11 @@ index 15e12ce..b0d989e 100644
 -    } else {
 -      ++g_cache_aciertos;
 -      TocarBloque(clave, it->second);
-     }
+-    }
 -    const size_t dentro = byte_offset + copiados - static_cast<size_t>(b * kBloqueCache);
 -    if (dentro >= it->second.datos.size()) {
 -      break;  // the block ends before the requested range: end of file
--    }
+     }
 -    const size_t n = std::min(it->second.datos.size() - dentro, pedido - copiados);
 -    std::memcpy(buffer.data() + copiados, it->second.datos.data() + dentro, n);
 -    copiados += n;
@@ -1396,7 +1969,22 @@ index 15e12ce..b0d989e 100644
    }
    return true;
  }
-@@ -651,6 +909,22 @@ X_STATUS HostPathFile::Flush() {
+@@ -634,6 +892,14 @@ HostPathFile::~HostPathFile() {
+   if (ventana_contada_) {
+     g_ventanas_vivas.fetch_sub(1, std::memory_order_relaxed);
+   }
++  // Lot D (port 218) : un ouvert en lecture d'un fichier en lecture seule laisse son descripteur parqué pour le
++  // prochain ouvert du même fichier (HostPathEntry::Park).
++  const bool quiere_escribir =
++      (file_access() & (FileAccess::kGenericWrite | FileAccess::kFileWriteData |
++                        FileAccess::kFileAppendData | FileAccess::kGenericAll)) != 0;
++  if (file_handle_ && entry() && entry()->is_read_only() && !quiere_escribir) {
++    static_cast<HostPathEntry*>(entry())->Park(std::move(file_handle_));
++  }
+ }
+ 
+ void HostPathFile::Destroy() {
+@@ -651,6 +917,22 @@ X_STATUS HostPathFile::Flush() {
    return X_STATUS_SUCCESS;
  }
  
@@ -1906,10 +2494,23 @@ index 57fd161..9427c88 100644
  REX_EXPORT(__imp__KeInitializeEvent, rex::kernel::xboxkrnl::KeInitializeEvent_entry)
  REX_EXPORT(__imp__KeSetEvent, rex::kernel::xboxkrnl::KeSetEvent_entry)
 diff --git a/sdk/src/system/kernel_state.cpp b/sdk/src/system/kernel_state.cpp
-index 697399c..034b272 100644
+index 697399c..da424cc 100644
 --- a/sdk/src/system/kernel_state.cpp
 +++ b/sdk/src/system/kernel_state.cpp
-@@ -43,9 +43,16 @@
+@@ -14,9 +14,12 @@
+ #include <filesystem>
+ #include <string>
+ 
++#include <fstream>
++#include <sstream>
+ #include <fmt/format.h>
+ #include <rex/assert.h>
+ #include <rex/image_info.h>
++#include <toml++/toml.hpp>
+ #include <rex/logging.h>
+ #include <rex/math.h>
+ #include <rex/ppc/function.h>
+@@ -43,9 +46,16 @@
  #include <rex/system/xthread.h>
  #include <rex/system/xtimer.h>
  
@@ -1928,7 +2529,97 @@ index 697399c..034b272 100644
  
  // This is a global object initialized with the XboxkrnlModule.
  // It references the current kernel state object that all kernel methods should
-@@ -1220,6 +1227,14 @@ void KernelState::CompleteOverlappedDeferredEx(
+@@ -280,6 +290,79 @@ std::vector<AchievementInfo> KernelState::loaded_achievements() const {
+   return achievement_manager_.ListAchievements();
+ }
+ 
++// torchlight (2026-12-16, liartes/torchlight-nx#2) : names.toml à côté de <TitleID>.toml pour PortZone (magasin de
++// ports sur la Switch, qui ne peut pas lire le XDBF chiffré de default.xex) : title_id, puis pour chaque succès son
++// id, son gamerscore et, dans chacune des langues du jeu, son nom, sa description et son texte verrouillé. Écrit à
++// chaque démarrage depuis le XDBF du joueur, seulement s'il diffère du fichier présent. D'après WriteNamesLocked() de
++// fnxf_xiii (app/src/renut_engine/gpu/backend/achievement_popup.cpp, GPL-3.0).
++static void WriteAchievementNames(const util::XdbfGameData& db, uint32_t title_id,
++                                  const std::filesystem::path& dir) {
++  const auto entries = db.GetAchievements();
++  if (entries.empty()) {
++    return;
++  }
++  struct Lang {
++    XLanguage id;
++    const char* key;
++  };
++  static constexpr Lang kLangs[] = {{XLanguage::kEnglish, "english"},
++                                    {XLanguage::kGerman, "german"},
++                                    {XLanguage::kFrench, "french"},
++                                    {XLanguage::kSpanish, "spanish"},
++                                    {XLanguage::kItalian, "italian"}};
++  toml::table root;
++  root.insert("title_id", fmt::format("{:08X}", title_id));
++  toml::array list;
++  for (const auto& e : entries) {
++    toml::table t;
++    t.insert("id", int64_t(uint16_t(e.id)));
++    t.insert("gamerscore", int64_t(uint16_t(e.gamerscore)));
++    t.insert("flags", int64_t(uint32_t(e.flags)));
++    for (const Lang& l : kLangs) {
++      if (db.title(l.id).empty()) {
++        continue;  // pas une des langues du jeu
++      }
++      t.insert(std::string("label_") + l.key, db.GetStringTableEntry(l.id, uint16_t(e.label_id)));
++      t.insert(std::string("description_") + l.key,
++               db.GetStringTableEntry(l.id, uint16_t(e.description_id)));
++      t.insert(std::string("locked_") + l.key, db.GetStringTableEntry(l.id, uint16_t(e.unachieved_id)));
++    }
++    list.push_back(std::move(t));
++  }
++  root.insert("achievements", std::move(list));
++  std::ostringstream text;
++  text << "# The game's achievements (names, gamerscore, texts), written from default.xex at each start.\n\n"
++       << root << "\n";
++  const std::filesystem::path path = dir / "names.toml";
++  {
++    std::ifstream in(path, std::ios::binary);
++    std::ostringstream old;
++    if (in) {
++      old << in.rdbuf();
++    }
++    if (in && old.str() == text.str()) {
++      return;
++    }
++  }
++  std::error_code ec;
++  std::filesystem::create_directories(dir, ec);
++  std::filesystem::path tmp = path;
++  tmp += ".tmp";
++  {
++    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
++    out << text.str();
++    if (!out.good()) {
++      REXSYS_WARN("Achievement names: cannot write {}", tmp.string());
++      return;
++    }
++  }
++  std::filesystem::remove(path, ec);
++  ec.clear();
++  std::filesystem::rename(tmp, path, ec);
++  REXSYS_INFO("Achievement names: {} achievements written to {}{}", entries.size(), path.string(),
++              ec ? " (rename failed: " + ec.message() + ")" : "");
++}
++
+ void KernelState::LoadAchievementsData() {
+   std::vector<AchievementInfo> achievements;
+ 
+@@ -311,6 +394,9 @@ void KernelState::LoadAchievementsData() {
+     achievement_manager_.SetUnlockSavePath(user_root / "achievements" /
+                                            fmt::format("{:08X}.toml", title_id()));
+     achievement_manager_.LoadUnlockState();
++    if (db.is_valid()) {
++      WriteAchievementNames(db, title_id(), user_root / "achievements");
++    }
+   }
+ }
+ 
+@@ -1220,6 +1306,14 @@ void KernelState::CompleteOverlappedDeferredEx(
    auto ptr = memory()->TranslateVirtual(overlapped_ptr);
    XOverlappedSetResult(ptr, X_ERROR_IO_PENDING);
    XOverlappedSetContext(ptr, XThread::GetCurrentThreadHandle());
@@ -1943,7 +2634,7 @@ index 697399c..034b272 100644
    auto global_lock = global_critical_region_.Acquire();
    dispatch_queue_.push_back(
        [this, completion_callback, overlapped_ptr, pre_callback, post_callback]() {
-@@ -1227,9 +1242,12 @@ void KernelState::CompleteOverlappedDeferredEx(
+@@ -1227,9 +1321,12 @@ void KernelState::CompleteOverlappedDeferredEx(
          if (pre_callback) {
            pre_callback();
          }
@@ -2109,10 +2800,10 @@ index 4179e8b..e98cc5e 100644
  
  void XFile::RegisterIOCompletionPort(uint32_t key, object_ref<XIOCompletion> port) {
 diff --git a/sdk/src/system/xmemory.cpp b/sdk/src/system/xmemory.cpp
-index 9ab905b..df70037 100644
+index 9ab905b..6b8e7fb 100644
 --- a/sdk/src/system/xmemory.cpp
 +++ b/sdk/src/system/xmemory.cpp
-@@ -41,6 +41,23 @@ REXCVAR_DEFINE_BOOL(protect_on_release, false, "Memory",
+@@ -41,6 +41,36 @@ REXCVAR_DEFINE_BOOL(protect_on_release, false, "Memory",
  
  REXCVAR_DEFINE_BOOL(scribble_heap, false, "Memory", "Scribble 0xCD into all allocated heap memory");
  
@@ -2133,10 +2824,23 @@ index 9ab905b..df70037 100644
 +REXCVAR_DEFINE_BOOL(heap_busqueda_verif, false, "Memory",
 +                    "Diagnostico: AllocRange hace las dos busquedas y las compara, y revisa los contadores.");
 +
++// torchlight (2026-12-16, couche C5 ; blur-nx CG-08 et idée 244 de renut_nx_ultimate_base) : les mots des sites d'appels
++// indirects (switch/tools/appels_indirects.py, section rex_site_cache) et les 2 048 cibles par adresse. Les bornes de la
++// section viennent de l'éditeur de liens (faibles : une build sans code généré n'a pas cette section) ; le drapeau dit
++// qu'un mot a été rempli depuis le dernier vidage.
++extern "C" {
++__attribute__((visibility("hidden"))) unsigned char g_rex_site_cache_dirty = 0;
++#if defined(__SWITCH__)
++extern uint64_t __start_rex_site_cache[] __attribute__((weak));
++extern uint64_t __stop_rex_site_cache[] __attribute__((weak));
++__attribute__((section("rex_site_cache"), used, visibility("hidden"), aligned(64))) uint64_t rex_targets[2048] = {};
++#endif
++}
++
  namespace rex::memory {
  
  uint32_t get_page_count(uint32_t value, uint32_t page_size, uint32_t page_size_shift) {
-@@ -131,6 +148,17 @@ Memory::~Memory() {
+@@ -131,6 +161,17 @@ Memory::~Memory() {
    physical_membase_ = nullptr;
  }
  
@@ -2154,7 +2858,7 @@ index 9ab905b..df70037 100644
  bool Memory::Initialize() {
    file_name_ = fmt::format("xenia_memory_{}", chrono::Clock::QueryHostTickCount());
  
-@@ -138,7 +166,8 @@ bool Memory::Initialize() {
+@@ -138,7 +179,8 @@ bool Memory::Initialize() {
    // uncommitted (so it shouldn't expand page file).
    // Round up to allocation granularity to accommodate platforms with large pages.
    const size_t mapping_size =
@@ -2164,7 +2868,7 @@ index 9ab905b..df70037 100644
                      static_cast<size_t>(system_allocation_granularity_));
    mapping_ = rex::memory::CreateFileMappingHandle(file_name_, mapping_size,
                                                    rex::memory::PageAccess::kReadWrite, false);
-@@ -186,7 +215,7 @@ bool Memory::Initialize() {
+@@ -186,7 +228,7 @@ bool Memory::Initialize() {
    }
  #endif
    virtual_membase_ = mapping_base_;
@@ -2173,7 +2877,7 @@ index 9ab905b..df70037 100644
  
    REXSYS_INFO("Guest memory arena mapped: virtual base 0x{:016X}, physical base 0x{:016X}",
                reinterpret_cast<uintptr_t>(virtual_membase_),
-@@ -331,8 +360,8 @@ static const struct {
+@@ -331,8 +373,8 @@ static const struct {
      },
      //          - physical raw
      {
@@ -2184,7 +2888,21 @@ index 9ab905b..df70037 100644
          0x0000000100000000ull,
      },
  };
-@@ -1090,6 +1119,7 @@ void BaseHeap::Initialize(memory::Memory* memory, uint8_t* membase, HeapType hea
+@@ -885,6 +927,13 @@ bool Memory::SetFunction(uint32_t guest_address, PPCFunc* host_function) {
+   }
+   auto* slot = TranslateVirtual<PPCFunc**>(table_address);
+   *slot = host_function;
++#if defined(__SWITCH__)
++  // torchlight C5 : les mots des sites (et rex_targets) peuvent tenir l'ancienne fonction : vidés, s'il en a été rempli.
++  if (__atomic_load_n(&g_rex_site_cache_dirty, __ATOMIC_RELAXED)) {
++    __atomic_store_n(&g_rex_site_cache_dirty, 0, __ATOMIC_RELAXED);
++    for (uint64_t* p = __start_rex_site_cache; p < __stop_rex_site_cache; ++p) __atomic_store_n(p, 0, __ATOMIC_RELAXED);
++  }
++#endif
+   return true;
+ }
+ 
+@@ -1090,6 +1139,7 @@ void BaseHeap::Initialize(memory::Memory* memory, uint8_t* membase, HeapType hea
    host_address_offset_ = host_address_offset;
    page_table_.resize(heap_size / page_size);
    unreserved_page_count_ = uint32_t(page_table_.size());
@@ -2192,7 +2910,7 @@ index 9ab905b..df70037 100644
  }
  
  void BaseHeap::Dispose() {
-@@ -1222,9 +1252,13 @@ bool BaseHeap::Restore(stream::ByteStream* stream) {
+@@ -1222,9 +1272,13 @@ bool BaseHeap::Restore(stream::ByteStream* stream) {
    // the global critical region held by its caller.
    auto global_lock = AcquireHostPageReconcileLock();
  
@@ -2206,7 +2924,7 @@ index 9ab905b..df70037 100644
      if (!page.state) {
        // Unallocated.
        continue;
-@@ -1408,6 +1442,9 @@ bool BaseHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t alignme
+@@ -1408,6 +1462,9 @@ bool BaseHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t alignme
    // Set page state.
    for (uint32_t page_number = start_page_number; page_number <= end_page_number; ++page_number) {
      auto& page_entry = page_table_[page_number];
@@ -2216,7 +2934,7 @@ index 9ab905b..df70037 100644
      if (allocation_type & memory::kMemoryAllocationReserve) {
        if (!page_entry.state) {
          unreserved_page_count_--;
-@@ -1477,43 +1514,85 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t
+@@ -1477,43 +1534,85 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t
    uint32_t max_base_page_number = high_page_number + 1 - page_count;
    if (top_down) {
      max_base_page_number -= max_base_page_number % page_scan_stride;
@@ -2333,7 +3051,7 @@ index 9ab905b..df70037 100644
    } else {
      for (uint32_t base_page_number = low_page_number; base_page_number <= max_base_page_number;
           base_page_number += page_scan_stride) {
-@@ -1574,6 +1653,7 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t
+@@ -1574,6 +1673,7 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t
      auto& page_entry = page_table_[page_number];
      if (!page_entry.state) {
        unreserved_page_count_--;
@@ -2341,7 +3059,7 @@ index 9ab905b..df70037 100644
      }
      page_entry.base_address = start_page_number;
      page_entry.region_page_count = page_count;
-@@ -1683,6 +1763,9 @@ bool BaseHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
+@@ -1683,6 +1783,9 @@ bool BaseHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
    uint32_t end_page_number = base_page_number + base_page_entry.region_page_count - 1;
    for (uint32_t page_number = base_page_number; page_number <= end_page_number; ++page_number) {
      auto& page_entry = page_table_[page_number];
@@ -2351,6 +3069,51 @@ index 9ab905b..df70037 100644
      page_entry.qword = 0;
      unreserved_page_count_++;
    }
+diff --git a/sdk/src/system/xthread.cpp b/sdk/src/system/xthread.cpp
+index af02bc0..cc5a538 100644
+--- a/sdk/src/system/xthread.cpp
++++ b/sdk/src/system/xthread.cpp
+@@ -35,6 +35,7 @@
+ #include <rex/system/xmutant.h>
+ #include <rex/system/xthread.h>
+ #include <rex/thread.h>
++#include <rex/trail.h>
+ #include <rex/vec128.h>
+ 
+ #if REX_PLATFORM_SWITCH
+@@ -94,6 +95,7 @@ XThread::XThread(KernelState* kernel_state, uint32_t stack_size, uint32_t xapi_t
+ }
+ 
+ XThread::~XThread() {
++  if (thread_state_) rex::trail::ThreadEnds(thread_state_->context());  // torchlight C4 (port 779 : un thread qui n'a pas atteint Exit)
+   if (main_fiber_) {
+     main_fiber_->Destroy();
+     main_fiber_ = nullptr;
+@@ -536,6 +538,7 @@ X_STATUS XThread::Exit(int exit_code) {
+   // into pthread_exit(). Otherwise ReleaseHandle() below may delete `this`
+   // while this method is still running.
+   auto self = retain_object(this);
++  rex::trail::ThreadEnds(thread_state_->context());  // torchlight C4 (port 779)
+ 
+   // Mark as terminated before running down APCs.
+   auto kthread = guest_object<X_KTHREAD>();
+@@ -584,6 +587,7 @@ X_STATUS XThread::Exit(int exit_code) {
+ 
+ X_STATUS XThread::Terminate(int exit_code) {
+   // TODO(benvanik): inform the profiler that this thread is exiting.
++  rex::trail::ThreadEnds(thread_state_->context());  // torchlight C4 (port 779)
+ 
+   // Set exit code.
+   X_KTHREAD* thread = guest_object<X_KTHREAD>();
+@@ -684,6 +688,8 @@ void XThread::Execute() {
+   // when another fiber switches back to the main execution context.
+   main_fiber_ = rex::thread::Fiber::ConvertCurrentThread();
+ 
++  if (guest_thread_) rex::trail::ThreadStarts(ctx, thread_name_.c_str(), base);  // torchlight C4 (port 779)
++
+   // Execute the function
+   REXSYS_NOISY_DEBUG("XThread::Execute - Calling function at {:08X}", address);
+   func(*ctx, base);
 diff --git a/sdk/src/ui/presenter.cpp b/sdk/src/ui/presenter.cpp
 index b4c89f1..a606352 100644
 --- a/sdk/src/ui/presenter.cpp
@@ -2396,10 +3159,24 @@ index b71ce09..04fa431 100644
    /* It moved: the configuration raised it after we checked. */
    const bool bajada = FijarMemoria(emc0);
 diff --git a/sdk/src/ui/switch_perf.cpp b/sdk/src/ui/switch_perf.cpp
-index 6b3d30a..d222cbd 100644
+index 6b3d30a..1a7743a 100644
 --- a/sdk/src/ui/switch_perf.cpp
 +++ b/sdk/src/ui/switch_perf.cpp
-@@ -63,6 +63,8 @@ const char* RexSwitchLogDir(void);
+@@ -54,7 +54,12 @@
+ #include "rex/ui/switch_sysclk.h"
+ 
+ extern "C" {
+-void _start(void);
++/* Variable, pas fonction : lto1 refuse un lien avec une fonction de meme nom
++ * (voir exception_handler_switch.cpp) ; seule l'adresse est utilisee.
++ * Declaration seule (extern) : une definition ici creerait un _start en .bss qui
++ * capterait l'adresse du point d'entree de libnx, et le LTO la rejetterait
++ * (relocalisation truncatee : le .bss tombe a plus de 1 Mo du .crt0). */
++extern "C" char _start;
+ /* rexglue log folder, ending in '/' (switch_crash_hooks.c). */
+ const char* RexSwitchLogDir(void);
+ /*
+@@ -63,8 +68,15 @@ const char* RexSwitchLogDir(void);
   */
  size_t RexGmCommittedBytes(void);
  size_t RexGmMappedBytes(void);
@@ -2407,17 +3184,29 @@ index 6b3d30a..d222cbd 100644
 +size_t RexGmProtectedPages(void);
  /* 0 = sin probar, 1 = permisos (paginas vigiladas legibles), 2 = desmapeo. */
  int RexGmModoProteccion(void);
++/* torchlight (2026-12-14, lot I6) : le filet d'exceptions des lectures d'anticipation (lot I4,
++ * exception_handler_switch.cpp). Le rapport dit, à chaque relevé, quels sites devinent mal et combien de défauts ;
++ * l'auto-test fait une lecture fautive exprès, une fois, au démarrage (0 attendu). */
++void RexSpecLoadReport(FILE* f);
++uint32_t RexSpecLoadSelfTest(void);
  Result __real_threadCreate(Thread* t, ThreadFunc entry, void* arg, void* stack_mem,
-@@ -102,7 +104,7 @@ constexpr u64 kReportSeconds = 10;
+                            size_t stack_sz, int prio, int cpuid);
+ Result __real_threadClose(Thread* t);
+@@ -102,7 +114,12 @@ constexpr u64 kReportSeconds = 10;
   */
  constexpr u64 kStartDelayNs = 8000000000ULL;
  constexpr size_t kMaxSamples = 1 << 15;
 -constexpr size_t kFrames = 10;
-+constexpr size_t kFrames = 48;  // Torchlight : piles complètes (10 tronquait les fonctions appelées en profondeur)
++// Torchlight : 10 tronquait les fonctions appelées en profondeur ; 48 était la valeur des relevés de 2026-10/11.
++// Passé à 64 le 2026-12-01 pour le relevé « piles profondes » (piles-profondes.md), puis remis à 48 : 9 piles
++// seulement sur 153 478 saturaient à 64 (0,006 %), la profondeur ne cachait aucun point chaud. La chaîne est lue
++// dans la région de pile du thread et s'arrête au premier fp non croissant : au-delà de la profondeur réelle, rien
++// n'est lu. Coût mémoire d'un échantillon : 8 o par trame (Sample 32768 fois), ~4 Mio de plus à 64 qu'à 48.
++constexpr size_t kFrames = 48;
  constexpr unsigned kCounterCount = 33;
  // In <NRO folder>/logs/rex/ (switch_crash_hooks.c computes it at startup).
  std::string ReportPath() {
-@@ -262,6 +264,54 @@ void LimiteDeMapeo(u64* usado_mb, u64* tope_mb, u64* proceso_mb, u64* total_mb)
+@@ -262,6 +279,54 @@ void LimiteDeMapeo(u64* usado_mb, u64* tope_mb, u64* proceso_mb, u64* total_mb)
    svcCloseHandle(reslimit);
  }
  
@@ -2472,7 +3261,7 @@ index 6b3d30a..d222cbd 100644
  u64 g_base = 0, g_text_lo = 0, g_text_hi = 0;
  Thread g_thread;
  
-@@ -388,7 +438,7 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
+@@ -388,7 +453,7 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
    std::fprintf(f,
                 "==== %.1f s | modo: %s | juego %.1f fps | CPU total %.0f%% (400%% = 4 nucleos) | fallos/s: "
                 "lectura emulada %.0f, manejador SDK %.0f, reintento emulado %.0f, SEH %.0f, "
@@ -2481,7 +3270,7 @@ index 6b3d30a..d222cbd 100644
                 "limite de mapeo %llu/%llu MB, proceso %llu/%llu MB | "
                 "muestras %zu | vigilancia: %s | samplers: %.0f nuevos/s, %.0f parones/s\n",
                 seconds, mode, double(counters_now[0] - counters_last[0]) / seconds, total_cpu,
-@@ -398,7 +448,8 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
+@@ -398,13 +463,17 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
                 double(counters_now[4] - counters_last[4]) / seconds,
                 double(counters_now[17] - counters_last[17]) / seconds,
                 double(counters_now[18] - counters_last[18]) / seconds,
@@ -2491,7 +3280,16 @@ index 6b3d30a..d222cbd 100644
                 (u64)lim_usado, (u64)lim_tope, (u64)proc_usado, (u64)proc_total, g_sample_count,
                  (RexGmModoProteccion() == 1   ? "permisos (paginas legibles)"
                   : RexGmModoProteccion() == 2 ? "desmapeo (cada lectura falla)"
-@@ -421,6 +472,15 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
+                                               : "sin probar"),
+                 double(counters_now[20] - counters_last[20]) / seconds,
+                 double(counters_now[19] - counters_last[19]) / seconds);
++  /* torchlight (2026-12-14, lot I6) : les lectures d'anticipation qui ont fauté depuis le dernier relevé (lot I4) :
++   * une règle qui devine mal se voit ici, avec son adresse, ses défauts et ceux que le gestionnaire a rattrapés. */
++  RexSpecLoadReport(f);
+   // Work the game sends to the GPU, per presented frame. One screen is
+   // 1280x720 = 921,600 pixels.
+   const auto delta = [&](unsigned id) { return double(counters_now[id] - counters_last[id]); };
+@@ -421,6 +490,15 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
                 rex::ui::switch_saltynx::ModoBase(appletGetOperationMode() == AppletOperationMode_Console)
                     ? "sobremesa"
                     : "portatil");
@@ -2507,7 +3305,7 @@ index 6b3d30a..d222cbd 100644
    // Reverse-NX state as is, without interpretation. A whole test session was wasted because its
    // overlay said "Docked" while "Controlled by system" was Yes, and in that case its mode does not
    // rule: it only mirrors the console's. This shows at a glance which of the two is happening.
-@@ -551,6 +611,24 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
+@@ -551,6 +629,24 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
  
    std::vector<Sample> samples(g_samples, g_samples + g_sample_count);
    g_sample_count = 0;
@@ -2532,7 +3330,7 @@ index 6b3d30a..d222cbd 100644
    std::sort(samples.begin(), samples.end(),
              [](const Sample& a, const Sample& b) { return a.slot < b.slot; });
  
-@@ -816,6 +894,11 @@ void ProfilerMain(void*) {
+@@ -816,7 +912,25 @@ void ProfilerMain(void*) {
    if (FILE* f = std::fopen(ReportPath().c_str(), "w")) {
      std::fprintf(f, "imagen 0x%016" PRIx64 ", codigo hasta 0x%016" PRIx64 "\n\n", g_base,
                   g_text_hi);
@@ -2542,9 +3340,23 @@ index 6b3d30a..d222cbd 100644
 +    svcGetInfo(&programa, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
 +    std::fprintf(f, "Proceso del titulo %016" PRIx64 "\n", programa);
      std::fprintf(f, "Muestreo de pilas: %s\n", sample_stacks ? "activo (1 ms)" : "desactivado");
++    /* torchlight (2026-12-14, lot I6) : une lecture d'anticipation volontairement fautive, une fois, au démarrage
++     * (lot I4, RexSpecLoadSelfTest) : elle doit rendre 0 et le programme continuer. 0xFFFFFFFF : la mémoire de
++     * l'invité n'est pas encore mappée, rien n'est essayé. Seulement avec les règles (TORCHLIGHT_PF_PEEK) : une build
++     * sans règles est celle qu'on donne à Ryujinx, qui termine le programme sur cette lecture. */
++#if defined(TORCHLIGHT_PF_PEEK)
++    const uint32_t anticipacion = RexSpecLoadSelfTest();
++    if (anticipacion == 0)
++      std::fprintf(f, "Lectura de anticipacion fuera de la vista: 0, el programa sigue\n");
++    else if (anticipacion == 0xFFFFFFFFu)
++      std::fprintf(f, "Lectura de anticipacion: no probada (memoria del invitado sin mapear)\n");
++    else
++      std::fprintf(f, "Lectura de anticipacion fuera de la vista: %08X: el manejador no la tomo\n", anticipacion);
++#endif
      std::fclose(f);
    }
-@@ -830,12 +913,26 @@ void ProfilerMain(void*) {
+ 
+@@ -830,12 +944,26 @@ void ProfilerMain(void*) {
  
    size_t rr = 0;
    size_t mode_index = 0;
@@ -2573,7 +3385,7 @@ index 6b3d30a..d222cbd 100644
        Slot& s = g_slots[idx];
        const u32 h = s.handle.load();
        if (!h || !s.busy) {
-@@ -1021,6 +1118,92 @@ void __wrap_svcSleepThread(s64 nano) {
+@@ -1021,6 +1149,92 @@ void __wrap_svcSleepThread(s64 nano) {
   * shadow, 4 = SEH. 28..32 = draws per surface width from IssueDraw
   * (1600 or more, 1280-1599, 640-1279, 256-639, under 256).
   */
@@ -2696,6 +3508,27 @@ index d7559e4..0421633 100644
    std::ostringstream log_str;
  
    log_str << "Vulkan " << vk::to_string(vk::DebugUtilsMessageSeverityFlagBitsEXT(message_severity))
+diff --git a/sdk/src/ui/windowed_app_main_switch.cpp b/sdk/src/ui/windowed_app_main_switch.cpp
+index 4f79067..40bfb50 100644
+--- a/sdk/src/ui/windowed_app_main_switch.cpp
++++ b/sdk/src/ui/windowed_app_main_switch.cpp
+@@ -58,6 +58,16 @@ namespace {
+ }  // namespace
+ 
+ int main(int argc, char* argv[]) {
++  // Un lanceur qui ne fournit pas l'ABI homebrew (Ryujinx démarre le NRO comme
++  // un NSO : argc = 0, argv = NULL) laisse argv vide ; CLI11 lit argv[0]. Sur
++  // console, hbmenu passe toujours le chemin du .nro.
++  char fallback_argv0[] = "torchlight";
++  char* fallback_argv[] = {fallback_argv0, nullptr};
++  if (argc < 1 || argv == nullptr) {
++    argc = 1;
++    argv = fallback_argv;
++  }
++
+   auto remaining = rex::cvar::Init(argc, argv);
+   rex::cvar::ApplyEnvironment();
+   rex::InitLoggingEarly();
 diff --git a/sdk/thirdparty/CMakeLists.txt b/sdk/thirdparty/CMakeLists.txt
 index aa3c58c..4a09c14 100644
 --- a/sdk/thirdparty/CMakeLists.txt
@@ -2726,3 +3559,971 @@ index aa3c58c..4a09c14 100644
      set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
      set(SKIP_GLSLANG_INSTALL ON CACHE BOOL "" FORCE)
      # Enable RTTI for spv::Builder inheritance in SpirvBuilder
+diff --git a/sdk/include/rex/ppc/float_be.h b/sdk/include/rex/ppc/float_be.h
+new file mode 100644
+index 0000000..918ae0c
+--- /dev/null
++++ b/sdk/include/rex/ppc/float_be.h
+@@ -0,0 +1,103 @@
++/**
++ * blur-nx (2026-11-13, M-23 of docs/cpu-moonshots-50-1113.md): a guest single-precision value stored big-endian from
++ * the vector unit. The generated code's single stores (stfs) go `fmov w, s; rev w; str w`: the move from the vector
++ * unit to the general registers is the slow step on the Cortex-A57 (5 cycles). Swapped in the vector unit and stored
++ * from there it is `rev32 v.8b; str s`: the same four bytes. Used by tools/float_loads.py's REX_STORE_*F32ANY forms
++ * (with CG-13 on: REX_FPCR_ONE_MODE) and checked against the integer form by app/src/cpu/banjo_forms_selfcheck.cpp.
++ * Other targets: the integer form.
++ */
++#pragma once
++
++#include <cstdint>
++#include <cstring>
++
++#if defined(__aarch64__) || defined(_M_ARM64)
++#include <arm_neon.h>
++#endif
++
++namespace rex::ppc {
++
++[[gnu::always_inline]] inline void FloatToBigEndian(void* p, float f) noexcept {
++#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__GNUC__) && !defined(REX_FLOAT_BE_LANE_FORM)
++  // renut-ultimate (2026-12-09, game-code idea 87; docs/game-code-ideas.md): the swap on the register the value is in.
++  // The lane form below makes GCC clear the upper lanes first (`fmov s0, s0` or `dup v0.2s`: an instruction and 3
++  // cycles more per store, so it took as many instructions as the integer form it replaced). `rev32 v.8b` reads and
++  // writes only the low 64 bits; the stored low 32 are the same bytes. A constant takes the integer form (its swapped
++  // bits as an immediate: `mov w, #k; str w`, or `str wzr`). REX_FLOAT_BE_LANE_FORM: the lane form.
++  if (__builtin_constant_p(f)) {
++    uint32_t u;
++    std::memcpy(&u, &f, 4);
++    u = __builtin_bswap32(u);
++    std::memcpy(p, &u, 4);
++    return;
++  }
++  // (2026-12-13, game-code idea 189: into a register of its own. Tied to the value's, a value used again after the store
++  // was copied first: `fmov s, s`, 0.28 % of all the instructions Beautiful Katamari's game code runs.)
++  float swapped;
++  asm("rev32 %0.8b, %1.8b" : "=w"(swapped) : "w"(f));
++  std::memcpy(p, &swapped, 4);  // str s
++#elif defined(__aarch64__) || defined(_M_ARM64)
++  const float32x2_t v = vset_lane_f32(f, vdup_n_f32(0.0f), 0);
++  const float s = vget_lane_f32(vreinterpret_f32_u8(vrev32_u8(vreinterpret_u8_f32(v))), 0);  // rev32
++  std::memcpy(p, &s, 4);                                                                   // str s
++#else
++  uint32_t u;
++  std::memcpy(&u, &f, 4);
++  u = __builtin_bswap32(u);
++  std::memcpy(p, &u, 4);
++#endif
++}
++
++// The load's twin (tools/float_loads.py's RexFloatFromBigEndian, in the generated pch): for the self-check.
++[[gnu::always_inline]] inline float FloatFromBigEndian(const void* p) noexcept {
++#if defined(__aarch64__) || defined(_M_ARM64)
++  float f;
++  std::memcpy(&f, p, 4);  // ldr s
++  const float32x2_t v = vset_lane_f32(f, vdup_n_f32(0.0f), 0);
++  return vget_lane_f32(vreinterpret_f32_u8(vrev32_u8(vreinterpret_u8_f32(v))), 0);  // rev32
++#else
++  uint32_t u;
++  std::memcpy(&u, p, 4);
++  u = __builtin_bswap32(u);
++  float f;
++  std::memcpy(&f, &u, 4);
++  return f;
++#endif
++}
++
++// blur-nx (2026-11-17, #231 of docs/cpu-codegen-universal-30-1116.md): a guest double loaded big-endian into the vector
++// unit, `ldr d; rev64 v.8b` instead of `ldr x; rev x; fmov d, x` (the 5-cycle move between the register files). Only
++// the bits move (no floating-point operation, so no NaN is quieted). tools/float_loads.py --doubles writes it where the
++// loaded register's next use is double arithmetic; checked against the integer form by banjo_forms_selfcheck.cpp.
++[[gnu::always_inline]] inline double DoubleFromBigEndian(const void* p) noexcept {
++#if defined(__aarch64__) || defined(_M_ARM64)
++  double d;
++  std::memcpy(&d, p, 8);                                                                  // ldr d
++  return vget_lane_f64(vreinterpret_f64_u8(vrev64_u8(vreinterpret_u8_f64(vdup_n_f64(d)))), 0);  // rev64
++#else
++  uint64_t u;
++  std::memcpy(&u, p, 8);
++  u = __builtin_bswap64(u);
++  double d;
++  std::memcpy(&d, &u, 8);
++  return d;
++#endif
++}
++
++// renut-ultimate (2026-12-09, game-code idea 86; docs/game-code-ideas.md): the store counterpart, a guest double
++// written big-endian from the vector unit, `rev64 v.8b; str d` instead of `fmov x, d; rev x; str x`. Only the bits move
++// (no floating-point operation: a NaN's bits are kept). tools/double_stores.py writes it where a store's value is a
++// float register's bits (stfd).
++[[gnu::always_inline]] inline void DoubleToBigEndian(void* p, double v) noexcept {
++#if defined(__aarch64__) || defined(_M_ARM64)
++  const double s = vget_lane_f64(vreinterpret_f64_u8(vrev64_u8(vreinterpret_u8_f64(vdup_n_f64(v)))), 0);  // rev64
++  std::memcpy(p, &s, 8);                                                                                       // str d
++#else
++  uint64_t u;
++  std::memcpy(&u, &v, 8);
++  u = __builtin_bswap64(u);
++  std::memcpy(p, &u, 8);
++#endif
++}
++
++}  // namespace rex::ppc
+diff --git a/sdk/include/rex/ppc/vec_unaligned.h b/sdk/include/rex/ppc/vec_unaligned.h
+new file mode 100644
+index 0000000..da20c55
+--- /dev/null
++++ b/sdk/include/rex/ppc/vec_unaligned.h
+@@ -0,0 +1,75 @@
++/**
++ * @file        rex/ppc/vec_unaligned.h
++ * @brief       stvlx / stvrx without byte loops (from sasrt-nx, 2026-10-14; idea 5 of sa2-nx's list; banjo-nx's copy)
++ *
++ * The generator writes the left and right unaligned vector stores as loops of single-byte stores:
++ *   stvlx vS,EA:  for (i = 0; i < 16 - (EA & 15); i++) MEM[EA + i]     = vS.u8[15 - i]   (guest bytes 0.. of vS)
++ *   stvrx vS,EA:  for (i = 0; i < (EA & 15); i++)      MEM[EA - i - 1] = vS.u8[i]        (its last EA & 15 bytes)
++ * (a register's guest byte j is u8[15 - j]). tools/vec_unaligned_stores.py writes them as REX_STVLX / REX_STVRX, which
++ * reverse the vector once and store the same bytes with at most five stores of 16, 8, 4, 2 and 1 bytes.
++ *
++ * Exact: every byte the loop writes gets the same value, and no other byte is written.
++ *   left:  b[j] = u8[15 - j], and MEM[EA + j] = b[j] for j < 16 - (EA & 15), the loop's bytes;
++ *   right: with k = EA & 15 and block = EA & ~15, MEM[block + m] = b[16 - k + m] = u8[k - 1 - m] for m < k, which is
++ *          the loop's MEM[EA - i - 1] = u8[i] with m = k - 1 - i.
++ * The range stays inside EA's 16-byte block, which never straddles 0xE0000000 (the host offset of that view), so one
++ * host address serves the whole range. Only the order of the byte writes differs, which another thread reading the
++ * block in the middle of the store could see (these are ordinary data stores, never hardware registers).
++ *
++ * Tested by sdk/tests/vec_unaligned_test.cpp (every alignment against the loops).
++ */
++#pragma once
++
++#include <cstdint>
++
++namespace rex::ppc {
++
++/// The guest byte order of a vector register's 16 bytes (u8[15 - j] is guest byte j). The register is copied to a
++/// local first, so the compiler knows it cannot overlap `b` (otherwise GCC adds an overlap test and a byte path).
++[[gnu::always_inline]] inline void GuestBytes(const uint8_t* u8, uint8_t* b) noexcept {
++  uint8_t in[16];
++  __builtin_memcpy(in, u8, 16);
++  for (int j = 0; j < 16; ++j) b[j] = in[15 - j];
++}
++
++/// 1 <= n <= 16 bytes from s to d, at most five stores.
++[[gnu::always_inline]] inline void StoreBytes(uint8_t* d, const uint8_t* s, uint32_t n) noexcept {
++  if (n == 16) {
++    __builtin_memcpy(d, s, 16);
++    return;
++  }
++  if (n & 8) {
++    __builtin_memcpy(d, s, 8);
++    d += 8;
++    s += 8;
++  }
++  if (n & 4) {
++    __builtin_memcpy(d, s, 4);
++    d += 4;
++    s += 4;
++  }
++  if (n & 2) {
++    __builtin_memcpy(d, s, 2);
++    d += 2;
++    s += 2;
++  }
++  if (n & 1) *d = *s;
++}
++
++/// stvlx: `host` is the host address of `ea`; the guest bytes 0 .. 15 - (ea & 15) of the vector at ea, upward.
++[[gnu::always_inline]] inline void StoreVectorLeft(uint8_t* host, uint32_t ea, const uint8_t* u8) noexcept {
++  uint8_t b[16];
++  GuestBytes(u8, b);
++  StoreBytes(host, b, 16 - (ea & 15));
++}
++
++/// stvrx: `block` is the host address of ea & ~15; the vector's last ea & 15 guest bytes at the start of the block.
++[[gnu::always_inline]] inline void StoreVectorRight(uint8_t* block, uint32_t ea, const uint8_t* u8) noexcept {
++  const uint32_t k = ea & 15;
++  if (!k) return;
++  uint8_t b[16];
++  GuestBytes(u8, b);
++  StoreBytes(block, b + 16 - k, k);
++}
++
++}  // namespace rex::ppc
+diff --git a/sdk/src/core/address_event_core.h b/sdk/src/core/address_event_core.h
+new file mode 100644
+index 0000000..9cd19b6
+--- /dev/null
++++ b/sdk/src/core/address_event_core.h
+@@ -0,0 +1,108 @@
++/**
++ * Lot C du plan renut (port 65 de renut_nx_ultimate_base, repris de sasrt-nx, 2026-11-10).
++ *
++ * Le blocage d'un événement (PosixCondition<Event>, threading_posix.cpp) sur une adresse au lieu de la variable
++ * de condition du mutex. Sur Horizon, le réveil d'une variable de condition donne le mutex à la thread réveillée
++ * tout de suite (svcSignalProcessWideKey prend l'étiquette du mutex pour elle), alors qu'elle peut ne pas tourner
++ * avant un moment. Un thread qui signale le même événement entre-temps se bloque derrière une thread qui ne
++ * tourne pas : c'est la course de sasrt-nx (thread principal 5,6 % dans pthread_mutex_lock sur PosixEvent::Set,
++ * ~2,3 ms par image).
++ *
++ * Ici, une thread bloquée dort sur un mot de 32 bits (svcWaitForAddress, « attendre tant que vaut ») et ne prend
++ * le mutex de l'événement qu'au moment où elle tourne de nouveau ; le signaleur change le mot sous le mutex et
++ * réveille l'adresse après l'avoir relâché.
++ *
++ * Sémantique de la Xbox 360, que la variable de condition ne respectait que parce que le second Set attendait le
++ * premier réveillé :
++ *   - un Set d'un événement à réinitialisation automatique qui trouve une thread bloquée en libère une (un
++ *     « crédit ») et laisse l'événement non signalé ;
++ *   - un Set d'un événement à réinitialisation manuelle libère toutes les threads bloquées à cet instant et
++ *     laisse l'événement signalé.
++ * Une thread réveillée consomme d'abord un crédit, puis le signal, puis son délai. blocked_ et grants_ sont
++ * protégés par le mutex du propriétaire ; le mot (gen) ne change que sous ce mutex, donc une thread qui l'a lu
++ * sous le mutex et dort « tant qu'il est égal » ne peut pas manquer un changement. Les threads bloquées
++ * revérifient toutes les safety_ns même sans réveil (filet).
++ *
++ * En-tête seul, templaté sur l'arbitre (svcWaitForAddress / svcSignalToAddress sur la console).
++ */
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++
++namespace rex::thread::detail {
++
++enum class AddressWaitResult { kSignaled, kGranted, kTimeout };
++
++template <typename Arbiter>
++class AddressEventCore {
++ public:
++  // Sous le mutex de l'événement : un Set. `signal` est l'état signalé de l'événement, écrit ici sous le mutex.
++  // Renvoie le nombre de threads à réveiller (0, 1 ou -1 pour toutes), à réveiller après avoir relâché le mutex.
++  int32_t SetLocked(bool manual_reset, bool& signal) {
++    int32_t wake = 0;
++    if (manual_reset) {
++      signal = true;
++      if (blocked_ > grants_) {
++        grants_ = blocked_;
++        wake = -1;
++      }
++    } else if (blocked_ > grants_) {
++      ++grants_;  // libérée directement : l'événement reste non signalé
++      wake = 1;
++    } else {
++      signal = true;
++    }
++    if (wake) {
++      gen_.fetch_add(1, std::memory_order_relaxed);
++    }
++    return wake;
++  }
++
++  void Wake(int32_t count) { Arbiter::Wake(&gen_, count); }
++
++  // Avec le mutex tenu (lock), l'événement trouvé non signalé et le délai non écoulé : dort jusqu'à un Set, la
++  // fin du délai ou l'intervalle de sûreté. Revient avec le mutex repris et la thread comptée puis décomptée.
++  template <typename Lock, typename Clock = std::chrono::steady_clock>
++  AddressWaitResult Block(Lock& lock, const bool& signal, bool infinite,
++                          typename Clock::time_point deadline, int64_t safety_ns) {
++    ++blocked_;
++    for (;;) {
++      // Lu sous le mutex, puis relâché : un Set ne peut pas changer gen entre cette lecture et le sommeil.
++      const uint32_t seen = gen_.load(std::memory_order_relaxed);
++      lock.unlock();
++      int64_t ns = safety_ns;
++      if (!infinite) {
++        const auto now = Clock::now();
++        const int64_t left =
++            now >= deadline ? 0 : std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
++        if (left < ns) {
++          ns = left;
++        }
++      }
++      Arbiter::WaitIfEqual(&gen_, seen, ns);
++      lock.lock();
++      if (grants_) {
++        --grants_;
++        --blocked_;
++        return AddressWaitResult::kGranted;
++      }
++      if (signal) {
++        --blocked_;
++        return AddressWaitResult::kSignaled;
++      }
++      if (!infinite && Clock::now() >= deadline) {
++        --blocked_;
++        return AddressWaitResult::kTimeout;
++      }
++    }
++  }
++
++ private:
++  std::atomic<uint32_t> gen_{0};  // l'adresse sur laquelle dorment les threads bloquées ; changée sous le mutex
++  uint32_t blocked_ = 0;          // threads dans Block
++  uint32_t grants_ = 0;           // parmi elles, libérées par un Set et pas encore réveillées (toujours <= blocked_)
++};
++
++}  // namespace rex::thread::detail
+diff --git a/sdk/include/rex/trail.h b/sdk/include/rex/trail.h
+new file mode 100644
+index 0000000..439e2e0
+--- /dev/null
++++ b/sdk/include/rex/trail.h
+@@ -0,0 +1,246 @@
++// renut-ultimate (2026-12-14, port 779; docs/memory-predictor.md, "The trail"): a game thread's memory fetched ahead of it by
++// another core.
++//
++// A game does nearly the same work every frame, so its objects come in the order of the last time. The game's thread writes
++// down where it is, one word a visit at the loads that wait most (REX_PF_TRAIL, tools/prefetch_ahead.py), and does nothing else for
++// it. A helper thread at the lowest priority, on a core with time to spare, reads those words, keeps the place in the last round
++// that matches them, and asks for the lines that came next there: into the L2, which the four cores share. The game's thread then
++// finds them 20 cycles away where the memory is 160 to 200.
++//
++// The helper only asks (PRFM): a wrong guess costs a line of the L2 and a trip on the bus, it can never change the game. Nothing
++// the game's thread does waits for the helper: no helper (no core free, the key off) and the game runs as without it.
++//
++// The trail: 2^17 words in a ring, a word an entry: the guest line (address / 64) and above its 26 bits a class. 0: that line
++// alone. Else (port 787) the entry is an object the game just took the address of, the class says which of the game's fans it has, and the
++// helper asks for the fan's lines of that object: one entry for what the loads of a loop's body will read in it, and no prefetch on the game's own
++// core, where each takes one of five buffers. Its end is the thread's own write position (PPCContext::trail), which the helper reads once a look. (A first form kept
++// some thousand entries in front of the writer empty instead. A helper that lost its core for a millisecond then wiped entries it had
++// yet to read, and stood there until the writer had come round: tools/tests/trail_test.cpp, part 5.) A writer that is a whole ring ahead
++// only spoils a guess.
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++
++struct PPCContext;
++
++namespace rex::trail {
++
++constexpr uint32_t kBits = 17, kSize = 1u << kBits, kMask = kSize - 1;
++constexpr uint32_t kKeep = kSize - 8192;         // how far back a place is still what was written there, if the helper is not far behind
++constexpr uint32_t kLine = 0x3FFFFFF;            // the line's bits
++constexpr uint32_t kFoundBits = 13, kRecentBits = 13;
++
++// A fan: the lines of an object that the game reads, counted from the line its first byte lies in. Objects start at any multiple of 16
++// as a rule, so each fan has four rows, by the object's place in its line; an entry's class is 1 + 4 * fan + place.
++struct Fan {
++  static constexpr uint32_t kLines = 15, kMost = 15;
++  uint8_t count = 0;
++  int8_t line[kLines]{};
++};
++// An object's entry: a game thread writes it (REX_PF_FAN), in as many instructions.
++constexpr uint32_t FanEntry(uint32_t object, uint32_t fan) { return object >> 6 | (1 + 4 * fan + (object >> 4 & 3)) << 26; }
++// The four rows of a fan with these offsets in bytes. False: too many lines, or too far away.
++constexpr bool FanRows(const int* offsets, uint32_t n, Fan rows[4]) {
++  for (int place = 0; place < 4; ++place) {
++    Fan& f = rows[place] = {};
++    for (uint32_t k = 0; k < n; ++k) {
++      const int at = offsets[k] + 16 * place, line = at >= 0 ? at / 64 : -((63 - at) / 64);
++      if (line < -128 || line > 127) return false;
++      bool has = false;
++      for (uint32_t i = 0; i < f.count; ++i) has |= f.line[i] == line;
++      if (has) continue;
++      if (f.count == Fan::kLines) return false;
++      f.line[f.count++] = int8_t(line);
++    }
++  }
++  return true;
++}
++
++// One thread's trail as the helper reads it. Also what tools/miss_replay.cpp's model runs, and tools/tests/trail_test.cpp.
++class Follower {
++ public:
++  // It asks for what stood near to ahead entries further on, and no further than `lines` lines before the game comes to them: the L2 the
++  // game has is some 12,000 lines for all threads, an object's entry brings up to fifteen of them, and what comes too early is gone again.
++  uint32_t ahead = 1500, near = 32, lines = 2000;
++  struct Counts {
++    uint64_t entries = 0, same = 0, found = 0, lost = 0, asked = 0;
++  } counts;
++
++  const Fan* fans = nullptr;  // `rows` of them, four a fan
++  uint32_t rows = 0;
++
++  // first: the number of the first entry (the tests start just before the count wraps).
++  void Start(const uint32_t* ring, uint32_t first = kSize) { ring_ = ring, n_ = first; }
++
++  // The writer is at `end` (its place in the ring). Up to `most` new entries, then what they tell to ask for, up to `asks` lines:
++  // ask(line). How many entries it took; `left`: whether there is more to take or to ask for.
++  template <class Ask>
++  uint32_t Step(uint32_t end, uint32_t most, uint32_t asks, Ask&& ask, bool* left = nullptr) {
++    const uint32_t* const ring = ring_;
++    uint32_t n = n_;
++    const uint32_t there = (end - n) & kMask, took = there < most ? there : most;
++    if (on_ && n - r_ >= kKeep) on_ = false;
++    for (uint32_t k = 0; k < took;) {
++      // The usual case, kept short: one entry after the other as the last time.
++      if (on_) {
++        uint32_t r = r_;
++        const uint32_t from = k;
++        while (k < took) {
++          const uint32_t e = ring[n & kMask];
++          if (r == n || ring[r & kMask] != e) break;
++          if (!(n & 7)) Found(e, n);
++          ++r, ++n, ++k;
++        }
++        counts.same += k - from;
++        r_ = r;
++        if (k == took) break;
++      }
++      Place(ring[n & kMask], n);
++      ++n, ++k;
++    }
++    n_ = n;
++    counts.entries += took;
++    bool more = took < there;
++    if (on_) {
++      uint32_t to = r_ + ahead, at = asked_;
++      if (int32_t(to - n) > 0) to = n;
++      if (int32_t(at - (r_ + near)) < 0 || int32_t(at - r_) > int32_t(4 * ahead)) at = r_ + near;
++      const uint32_t age = n >> kAgeBits & 63;
++      if (!rows) {
++        // No fans: an entry is one line, so `ahead` counts the lines too. On the console 40 % of the helper's time was one load here, the line's
++        // place in recent_, which is as large as the L1 and read all over: it is fetched some entries early (port 790; the requests are the same).
++        for (; int32_t(to - at) > 0; ++at) {
++          if (!asks) {
++            more = true;
++            break;
++          }
++          __builtin_prefetch(&recent_[Hash(ring[(at + kEarly) & kMask], kRecentBits)], 1, 3);
++          const uint32_t line = ring[at & kMask];
++          if (line > kLine) continue;  // (an object's entry, and no fans to say what that is)
++          if (Recent(line, age)) continue;
++          ++counts.asked;
++          --asks;
++          ask(line);
++        }
++        asked_ = at;
++        if (left) *left = more;
++        return took;
++      }
++      // the lines on their way: those asked for since the entry the thread is at now
++      const bool known = int32_t(at - r_) > 0 && at - r_ < kPlaces && asked_ == at;
++      const uint32_t arrived = known ? upto_[r_ & (kPlaces - 1)] : sum_;
++      while (int32_t(to - at) > 0 && sum_ - arrived < lines) {
++        if (!asks) {
++          more = true;
++          break;
++        }
++        upto_[at & (kPlaces - 1)] = sum_;
++        const uint32_t e = ring[at++ & kMask], c = e >> 26;
++        const auto want = [&](uint32_t line) {
++          if (Recent(line, age)) return;
++          ++counts.asked;
++          ++sum_;
++          if (asks) --asks;  // (an object's lines go together)
++          ask(line);
++        };
++        if (!c) {
++          want(e & kLine);
++        } else if (c <= rows) {
++          const Fan& f = fans[c - 1];
++          for (uint32_t k = 0; k < f.count; ++k) want((e + uint32_t(int32_t(f.line[k]))) & kLine);
++        }
++      }
++      asked_ = at;
++    }
++    if (left) *left = more;
++    return took;
++  }
++
++ private:
++  // A line is asked for again after 7,000 to 8,000 entries: until then the L2 has it as a rule (the model: 36 % fewer requests than with
++  // 500 to 1,000, and the same gain).
++  static constexpr uint32_t kAgeBits = 10, kRecentAges = 8, kEarly = 12;
++  const uint32_t* ring_ = nullptr;
++  uint32_t n_ = kSize, r_ = 0, asked_ = 0;  // entries read; the place in the last round; how far it has asked (counted on for ever)
++  static constexpr uint32_t kPlaces = 8192;
++  uint32_t sum_ = 0, upto_[kPlaces]{};      // the lines asked for, and how many that were before each entry was looked at
++  bool on_ = false;
++  // Both tables hold a few bits of the hash in place of the word itself (port 791): recent_ is 16 KB then, half the L1 it has to share, and an
++  // entry nobody wrote before is known by found_ alone, without a look into the ring, half a megabyte that is seldom in a cache.
++  uint32_t found_[1u << kFoundBits]{};      // by the entry: one of its places in the ring (kBits) and 15 more bits of its hash
++  uint16_t recent_[1u << kRecentBits]{};    // lines asked for: ten more bits of the hash, and when (n_ / 1,024, six bits). One line in a thousand
++                                            // is taken for another that was asked for, and the game fetches it itself
++
++  static uint32_t Hash(uint32_t e, uint32_t bits) { return (e * 0x9E3779B1u) >> (32 - bits); }
++  static uint32_t Tag(uint32_t e) { return (e * 0x9E3779B1u) << kFoundBits & ~kMask; }
++  void Found(uint32_t e, uint32_t n) { found_[Hash(e, kFoundBits)] = Tag(e) | (n & kMask); }
++  // Was the line asked for a moment ago? If not, it is now.
++  bool Recent(uint32_t line, uint32_t age) {
++    const uint32_t h = line * 0x9E3779B1u, tag = h >> (32 - kRecentBits - 10) & 0x3FF;
++    uint16_t& q = recent_[h >> (32 - kRecentBits)];
++    if ((q & 0x3FFu) == tag && ((age - (q >> 10)) & 63) < kRecentAges) return true;
++    q = uint16_t(tag | age << 10);
++    return false;
++  }
++
++  // Entry n is not the next one of the last round.
++  [[gnu::noinline]] void Place(uint32_t e, uint32_t n) {
++    bool same = false;
++    if (on_) {  // one a little further on: what stood between is gone
++      for (uint32_t d = 1; d < 16 && r_ + d - n > kSize; ++d) {
++        if (ring_[(r_ + d) & kMask] == e) {
++          r_ += d + 1;
++          same = true;
++          break;
++        }
++      }
++    }
++    if (same) {
++      ++counts.same;
++    } else if (const uint32_t f = found_[Hash(e, kFoundBits)], age = (n - f) & kMask; (f & ~kMask) == Tag(e) && age > 64 && age < kKeep && ring_[f & kMask] == e) {
++      r_ = n - age + 1;
++      on_ = true;
++      ++counts.found;
++    } else {
++      ++counts.lost;  // a new object: the place stays
++    }
++    if (!same || !(n & 7)) Found(e, n);
++  }
++};
++
++// Port 792 (pgr3-nx's timing, 2026-12-15): the helper judges its own asks. PGR3 learnt its main thread's order 100 % and still took 2.4 %
++// more CPU a frame with the asks than without; Beautiful Katamari's took 7 to 9 % less. So for some seconds every few minutes the helper asks
++// in every other phase (half a second) and not in the others, and follows the same either way. For each thread it follows, a pair of phases
++// gives a ratio: the thread's CPU time a visit with the asks over the same without. Where the median ratio is not lower than 1 - gain, the
++// thread writes no trail until the next look (sdk/src/core/trail.cpp).
++struct Judge {
++  static constexpr uint32_t kMostPairs = 64;
++  // The asks are on in the first half of even pairs and in the second half of odd ones: a drift over the look counts on both sides.
++  static constexpr bool Asking(uint32_t phase) { return ((phase & 1) == 0) != ((phase >> 1 & 1) != 0); }
++  static float Median(const float* ratios, uint32_t n) {
++    float s[kMostPairs];
++    n = n < kMostPairs ? n : kMostPairs;
++    for (uint32_t i = 0; i < n; ++i) {  // (a few dozen: an insertion sort)
++      uint32_t j = i;
++      for (; j > 0 && s[j - 1] > ratios[i]; --j) s[j] = s[j - 1];
++      s[j] = ratios[i];
++    }
++    return !n ? 1.0f : n & 1 ? s[n / 2] : 0.5f * (s[n / 2 - 1] + s[n / 2]);
++  }
++  // 1: keep asking, 0: stop, -1: fewer than `need` pairs, nothing to say.
++  static int Keep(const float* ratios, uint32_t n, uint32_t need, double gain) {
++    if (n < need || !n) return -1;
++    return Median(ratios, n) <= 1.0 - gain ? 1 : 0;
++  }
++};
++
++// The runtime's side (sdk/src/core/trail.cpp). A game thread starts (its context, its name) and ends; the first that memory_trail_threads
++// names starts the helper. Nothing on a PC.
++void ThreadStarts(PPCContext* ctx, const char* name, const uint8_t* base);
++void ThreadEnds(PPCContext* ctx);
++// The game's generated code has `trail` loads (its rules: app/src/cpu/banjo_hot_guest.cpp says so before any thread starts). Without
++// this no helper is made. fans: the rows of its `fan` rules (they stay where they are).
++void GameWrites(const Fan* fans = nullptr, uint32_t rows = 0);
++
++}  // namespace rex::trail
+diff --git a/sdk/src/core/trail.cpp b/sdk/src/core/trail.cpp
+new file mode 100644
+index 0000000..b1f7fdd
+--- /dev/null
++++ b/sdk/src/core/trail.cpp
+@@ -0,0 +1,406 @@
++// torchlight (2026-12-16, couche C4) : porté de renut_nx_ultimate_base (ports 779, 790, 791, 793 ; GPL-3.0) dans le SDK
++// nfsmw-nx. Changements : pas de RexSwitchAppCoreMask/ProcessCoreMask ici, memory_trail_cores vaut 0x3 par défaut (le
++// cœur 2 est celui du thread principal de Torchlight, épinglé, masque 0x4) ; les fans (port 787) restent dans rex/trail.h
++// mais aucune règle n'en écrit.
++// renut-ultimate (2026-12-14, port 779): the trail's helper thread. rex/trail.h says what it is for; here is who gets a trail and how the
++// helper spends its time.
++//
++// Who: every game thread is known from its start to its end, and the helper follows the ones that use the most time
++// (memory_trail_threads of them, looked at again every second). No game has to name its threads. A thread without a trail tests a
++// null pointer at each visit and goes on.
++//
++// The helper's time: it sleeps memory_trail_look_us between two looks, and longer while nothing is written; it never spins. It has the lowest
++// priority an application may give, on the cores the game's threads run on: but those have the same one as a rule, so it takes turns with
++// them and its time is not for nothing. What the console said (2026-12-15, Beautiful Katamari at normal clocks, port 790): three threads and a
++// look every 50 microseconds 18.2 % of a core, two and 100 us 16.1 %, the main thread -9.3 % both times. 40 % of that was one load that
++// missed the L1 (rex/trail.h, kEarly and recent_): 13.2 % since port 791. So: the two busiest threads, every 100 us, and 1,500 visits ahead, as a later look wants more of them.
++//
++// Port 792, the judge (rex/trail.h, Judge): PGR3's main thread took 2.4 % more CPU a frame with the asks (pgr3-nx, 2026-12-15). Half a minute
++// after the start and then every memory_trail_judge_every_s, the helper asks in every other memory_trail_judge_ms and not in the others, for
++// memory_trail_judge_pairs pairs; a thread whose CPU a visit was not lower with the asks by memory_trail_judge_gain writes no trail until the
++// next look ("[trail] judged" in the log). Only the helper writes a thread's trail pointer besides the thread itself: to null, again each second
++// while the thread is quiet (a visit under way may put it back), and the ring is never freed, so a late write lands in it.
++#include <rex/trail.h>
++
++#include <rex/cvar.h>
++#include <rex/logging.h>
++#include <rex/ppc/context.h>
++
++#if defined(__SWITCH__)
++#include <switch.h>
++
++#include <malloc.h>
++
++#include <algorithm>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <new>
++#include <utility>
++
++#include "threading_switch.h"
++
++extern "C" void RexSwitchPerfSetThreadName(uint32_t handle, const char* name) __attribute__((weak));  // sdk/src/ui/switch_perf.cpp
++#endif
++
++REXCVAR_DEFINE_BOOL(memory_trail, true, "Memory",
++                    "Switch: a helper thread on a free core fetches the busiest game threads' memory ahead of them, by the order "
++                    "their objects had a frame ago (rex/trail.h; only where the game's rules have `trail` loads). false: none")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_INT32(memory_trail_threads, 2, "Memory",
++                     "Switch: how many game threads memory_trail follows at a time, the busiest ones (1-6; 512 KB each)")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_INT32(memory_trail_ahead, 1500, "Memory",
++                     "Switch: how many visits ahead memory_trail asks (16-4096)")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_INT32(memory_trail_lines, 2000, "Memory",
++                     "Switch: how many lines memory_trail may have asked for that the game has not come to yet (64-8192): an object brings "
++                     "up to fifteen, and the L2 the game has is some 12,000")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_INT32(memory_trail_look_us, 100, "Memory",
++                     "Switch: memory_trail's sleep between two looks, in microseconds (2-1000; four times as long while its threads "
++                     "write nothing)")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_INT32(memory_trail_cores, 3, "Memory",
++                     "Switch: the cores memory_trail's helper may run on, a mask (torchlight: 0x3, core 2 is the main thread's; 0: 0x3)")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_BOOL(memory_trail_judge, true, "Memory",
++                    "Switch (port 792): memory_trail times its own asks every few minutes, and a thread they do not make faster writes no trail "
++                    "until the next look (\"[trail] judged\" in the log). false: it always asks")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_INT32(memory_trail_judge_ms, 500, "Memory",
++                     "Switch: memory_trail_judge's phases, with the asks and without, in milliseconds (100-10000)")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_INT32(memory_trail_judge_pairs, 12, "Memory",
++                     "Switch: how many pairs of phases memory_trail_judge times in a look (4-64)")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_INT32(memory_trail_judge_every_s, 300, "Memory",
++                     "Switch: seconds between two of memory_trail_judge's looks (10-3600; the first is half a minute after the start)")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_INT32(memory_trail_judge_gain, 5, "Memory",
++                     "Switch: how much less CPU a visit memory_trail_judge wants with the asks, in tenths of a percent (0-200; 5: 0.5 %)")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++
++namespace rex::trail {
++
++#if defined(__SWITCH__)
++namespace {
++
++constexpr int kMostThreads = 64, kMostTrails = 6;
++
++struct GameThread {
++  PPCContext* ctx = nullptr;
++  Handle handle = 0;
++  u64 ticks = 0;     // its CPU time at the last look
++  double share = 0;  // of a core, over some seconds
++  int trail = -1;
++  char name[32]{};
++};
++struct One {
++  Follower follower;
++  uint32_t* ring = nullptr;
++  std::atomic<PPCContext*> ctx{nullptr};  // whose trail it is
++  std::atomic<bool> looked{false};        // the helper is at it: the context must not go
++  std::atomic<bool> follow{false};
++  Follower::Counts said;
++  // Port 792, the judge's (the helper's thread only, under g_mutex)
++  Handle handle = 0;
++  bool quiet = false;            // judged: the asks did not pay, and the thread writes no trail until the next look
++  PPCContext* judged = nullptr;  // whose figures these are
++  u64 ticks0 = 0, visits0 = 0;   // at the start of the phase
++  double cost[2]{-1, -1};        // CPU ticks a visit, without the asks [0] and with them [1], in this pair
++  uint32_t pairs = 0;
++  float ratios[Judge::kMostPairs]{};
++};
++
++std::mutex g_mutex;  // g_threads, and which trail is whose
++GameThread g_threads[kMostThreads];
++One* g_trails[kMostTrails]{};
++const uint8_t* g_base = nullptr;
++Thread g_helper;
++bool g_started = false;
++constinit std::atomic<bool> g_game_writes{false};
++constinit const Fan* g_fans = nullptr;  // set before any game thread starts
++constinit uint32_t g_fan_rows = 0;
++
++double Weight(const GameThread& t) {
++  return t.share * (t.trail >= 0 && g_trails[t.trail]->follow.load(std::memory_order_relaxed) ? 1.33 : 1.0);
++}
++
++// A trail anew: the ring emptied, the follower made again where it lies (it has 96 KB, and assigned from a new one it was first built on this
++// thread's stack: port 787's first build ended there), and the judge's figures gone.
++void Begin(One& one) {
++  std::memset(one.ring, 0, kSize * 4);
++  std::destroy_at(&one.follower);
++  ::new (static_cast<void*>(&one.follower)) Follower();
++  one.follower.ahead = uint32_t(std::clamp(int(REXCVAR_GET(memory_trail_ahead)), 16, 4096));
++  one.follower.lines = uint32_t(std::clamp(int(REXCVAR_GET(memory_trail_lines)), 64, 8192));
++  one.follower.fans = g_fans;
++  one.follower.rows = g_fan_rows;
++  one.follower.Start(one.ring);
++  one.said = {};
++  one.quiet = false;
++  one.judged = nullptr;
++  one.pairs = 0;
++}
++
++void Ask(uint32_t line) {
++  const uint32_t ea = line << 6;
++  const uint8_t* host = g_base + ea;  // (torchlight : REX_PHYS_HOST_OFFSET vaut 0 sur la Switch ; le base ajoutait 4 Ko au-delà de 0xE0000000)
++  __asm__ __volatile__("prfm pldl2keep, [%0]" : : "r"(host));
++}
++
++// Once a second: the helper follows the busiest threads (over some seconds: a game's start is not its play), and one that is
++// followed for the first time gets its ring. A thread that is not followed any more keeps it, and goes on writing: nobody but the thread
++// itself can stop that safely, and it may be among the busiest again.
++void Choose(u64 passed) {
++  std::lock_guard lock(g_mutex);
++  const int most = std::clamp(int(REXCVAR_GET(memory_trail_threads)), 1, kMostTrails);
++  GameThread* best[kMostTrails]{};  // the busiest, the first the most
++  for (GameThread& t : g_threads) {
++    if (!t.ctx) continue;
++    u64 ticks = 0;
++    if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, t.handle, u64(-1)))) ticks = t.ticks;
++    const double now = t.ticks && passed ? double(ticks - t.ticks) / double(passed) : 0;
++    t.share = 0.75 * t.share + 0.25 * now;
++    t.ticks = ticks;
++    if (t.share < 0.03) continue;
++    GameThread* in = &t;
++    for (int k = 0; k < most && in; ++k)  // (a thread that is followed has to be beaten by a third)
++      if (!best[k] || Weight(*in) > Weight(*best[k])) std::swap(in, best[k]);
++  }
++  for (GameThread& t : g_threads)
++    if (t.ctx && t.trail >= 0) g_trails[t.trail]->follow.store(false, std::memory_order_relaxed);
++  for (GameThread* t : best) {
++    if (!t) continue;
++    if (t->trail < 0) {
++      int k = 0;
++      while (k < kMostTrails && g_trails[k] && g_trails[k]->ctx.load(std::memory_order_relaxed)) ++k;
++      if (k == kMostTrails) continue;
++      if (!g_trails[k]) {
++        One* one = new (std::nothrow) One;
++        uint32_t* ring = one ? static_cast<uint32_t*>(memalign(kSize * 4, kSize * 4)) : nullptr;  // (the writer wraps by its low bits)
++        if (!ring) {
++          delete one;
++          continue;
++        }
++        one->ring = ring;
++        g_trails[k] = one;
++      }
++      One& one = *g_trails[k];
++      Begin(one);
++      one.handle = t->handle;
++      t->trail = k;
++      std::atomic_ref<uint32_t*>(t->ctx->trail).store(one.ring, std::memory_order_release);
++      one.ctx.store(t->ctx, std::memory_order_release);
++      REXLOG_INFO("[trail] {} ({:.0f} % of a core) gets a trail: its memory is fetched ahead of it by the order of its last round", t->name,
++                  100.0 * t->share);
++    }
++    g_trails[t->trail]->follow.store(true, std::memory_order_relaxed);
++  }
++  // Port 792: a quiet thread's trail stays off (a visit under way when it was turned off writes the pointer back)
++  for (One* one : g_trails)
++    if (PPCContext* ctx = one && one->quiet ? one->ctx.load(std::memory_order_relaxed) : nullptr)
++      if (std::atomic_ref<uint32_t*>(ctx->trail).load(std::memory_order_relaxed))
++        std::atomic_ref<uint32_t*>(ctx->trail).store(nullptr, std::memory_order_relaxed);
++}
++
++// Port 792, the judge. A look starts: the quiet threads write their trails again (anew: the look's first phase is not timed, a round to learn).
++void LookStarts() {
++  std::lock_guard lock(g_mutex);
++  for (One* one : g_trails) {
++    if (!one) continue;
++    PPCContext* ctx = one->ctx.load(std::memory_order_relaxed);  // (under the lock: a thread that ends waits for it)
++    if (one->quiet && ctx) {
++      Begin(*one);
++      std::atomic_ref<uint32_t*>(ctx->trail).store(one->ring, std::memory_order_release);
++    }
++    one->judged = nullptr;
++    one->pairs = 0;
++  }
++}
++
++// A phase has ended (-1: the warm-up): each followed thread's CPU a visit in it, and a pair's ratio after its second half.
++void PhaseEnds(int32_t phase) {
++  std::lock_guard lock(g_mutex);
++  for (One* one : g_trails) {
++    if (!one) continue;
++    if (phase >= 0 && !(phase & 1)) one->cost[0] = one->cost[1] = -1;  // a pair starts
++    PPCContext* ctx = one->ctx.load(std::memory_order_relaxed);
++    u64 ticks = 0;
++    if (!ctx || one->quiet || !one->follow.load(std::memory_order_relaxed) ||
++        R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, one->handle, u64(-1)))) {
++      one->judged = nullptr;
++      continue;
++    }
++    const u64 visits = one->follower.counts.entries;
++    if (phase >= 0 && one->judged == ctx) {
++      const u64 dv = visits - one->visits0;
++      one->cost[Judge::Asking(uint32_t(phase)) ? 1 : 0] = dv >= 1000 ? double(ticks - one->ticks0) / double(dv) : -1;
++      if ((phase & 1) && one->cost[0] > 0 && one->cost[1] > 0 && one->pairs < Judge::kMostPairs)
++        one->ratios[one->pairs++] = float(one->cost[1] / one->cost[0]);
++    }
++    one->ticks0 = ticks, one->visits0 = visits, one->judged = ctx;
++  }
++}
++
++// The look's end: each followed thread's verdict.
++void LookEnds(uint32_t pairs, double gain) {
++  std::lock_guard lock(g_mutex);
++  for (const GameThread& t : g_threads) {
++    if (!t.ctx || t.trail < 0) continue;
++    One& one = *g_trails[t.trail];
++    if (one.ctx.load(std::memory_order_relaxed) != t.ctx || one.quiet) continue;
++    const int keep = Judge::Keep(one.ratios, one.pairs, pairs / 2, gain);
++    if (keep < 0) {
++      if (one.pairs || one.follow.load(std::memory_order_relaxed))
++        REXLOG_INFO("[trail] judged {}: {} pairs of {} timed, too few to say; it goes on asking", t.name, one.pairs, pairs);
++      continue;
++    }
++    REXLOG_INFO("[trail] judged {}: its CPU a visit {:+.1f} % with the asks (the median of {} pairs; wanted: {:.1f} % or less): {}", t.name,
++                100.0 * (Judge::Median(one.ratios, one.pairs) - 1.0), one.pairs, -100.0 * gain,
++                keep ? "they go on" : "no trail until the next look");
++    if (!keep) {
++      one.quiet = true;
++      std::atomic_ref<uint32_t*>(t.ctx->trail).store(nullptr, std::memory_order_relaxed);
++    }
++  }
++}
++
++void Say() {
++  std::lock_guard lock(g_mutex);
++  for (const GameThread& t : g_threads) {
++    if (!t.ctx || t.trail < 0) continue;
++    One& one = *g_trails[t.trail];
++    const Follower::Counts c = one.follower.counts, o = one.said;
++    one.said = c;
++    const double n = double(c.entries - o.entries);
++    if (n <= 0) continue;
++    REXLOG_INFO("[trail] {}: {:.0f} K visits a second, {:.1f} % as the last time, {:.1f} % found again, {:.1f} % new; {:.0f} K lines asked for a second",
++                t.name, n / 30e3, 100.0 * double(c.same - o.same) / n, 100.0 * double(c.found - o.found) / n,
++                100.0 * double(c.lost - o.lost) / n, double(c.asked - o.asked) / 30e3);
++  }
++}
++
++void Main(void*) {
++  if (RexSwitchPerfSetThreadName) RexSwitchPerfSetThreadName(threadGetCurHandle(), "trail helper");
++  const u64 second = armGetSystemTickFreq(), quiet = second / 2000;  // 500 us
++  const s64 sleep = s64(std::clamp(int(REXCVAR_GET(memory_trail_look_us)), 2, 1000)) * 1000;
++  u64 worked = armGetSystemTick(), chosen = worked, said = worked;
++  // Port 792, the judge: phase -1 is a warm-up (the trails woken again learn a round), 0 to 2 * pairs - 1 are timed; kIdle between looks.
++  const bool judge = REXCVAR_GET(memory_trail_judge);
++  const u64 phase_len = u64(std::clamp(int(REXCVAR_GET(memory_trail_judge_ms)), 100, 10000)) * second / 1000;
++  const uint32_t pairs = uint32_t(std::clamp(int(REXCVAR_GET(memory_trail_judge_pairs)), 4, int(Judge::kMostPairs)));
++  const u64 every = u64(std::clamp(int(REXCVAR_GET(memory_trail_judge_every_s)), 10, 3600));
++  const double gain = std::clamp(int(REXCVAR_GET(memory_trail_judge_gain)), 0, 200) / 1000.0;
++  constexpr int32_t kIdle = -2;
++  int32_t phase = kIdle;
++  u64 phase_at = worked, next_look = worked + 30 * second;  // (a game's first half minute is its loading)
++  bool asking = true;
++  for (;;) {
++    uint32_t took = 0;
++    bool more = false;
++    for (One* one : g_trails) {
++      if (!one || !one->follow.load(std::memory_order_relaxed) || one->quiet) continue;
++      one->looked.store(true, std::memory_order_seq_cst);
++      if (PPCContext* ctx = one->ctx.load(std::memory_order_seq_cst)) {
++        const uint32_t* at = std::atomic_ref<uint32_t*>(ctx->trail).load(std::memory_order_acquire);
++        if (at) {
++          const uint32_t end = uint32_t(at - one->ring) & kMask;
++          bool left = false;
++          // (without the asks it follows the same: the look's two sides differ by the PRFMs alone)
++          const uint32_t n = asking ? one->follower.Step(end, 1024, 256, Ask, &left)
++                                    : one->follower.Step(end, 1024, 256, [](uint32_t) {}, &left);
++          // the ring's lines it will write next, into the L2 to be written: no trip to the memory for them
++          for (uint32_t k = 0; k < n; k += 16) __asm__ __volatile__("prfm pstl2keep, [%0]" : : "r"(&one->ring[(end + 256 + k) & kMask]));
++          took += n;
++          more |= left;
++        }
++      }
++      one->looked.store(false, std::memory_order_release);
++    }
++    const u64 now = armGetSystemTick();
++    if (judge && phase == kIdle && int64_t(now - next_look) >= 0) {
++      LookStarts();
++      phase = -1, phase_at = now, asking = true;
++    } else if (judge && phase != kIdle && now - phase_at >= phase_len) {
++      PhaseEnds(phase);
++      phase_at = now;
++      if (++phase == int32_t(2 * pairs)) {
++        LookEnds(pairs, gain);
++        phase = kIdle, next_look = now + every * second, asking = true;
++      } else {
++        asking = Judge::Asking(uint32_t(phase));
++      }
++    }
++    if (took || more) worked = now;
++    if (more) continue;
++    if (now - chosen >= second) {
++      if (phase == kIdle) Choose(now - chosen);  // (during a look the same threads are followed: a pair needs both its halves)
++      chosen = now;
++      if (now - said >= 30 * second) {
++        Say();
++        said = now;
++      }
++    }
++    // Nothing written for half a millisecond: the thread waits for something. For a twentieth of a second: a menu, a loading screen.
++    const u64 still = now - worked;
++    svcSleepThread(still < quiet ? sleep : still < 100 * quiet ? 4 * sleep : std::max<s64>(4 * sleep, 1000000));
++  }
++}
++
++}  // namespace
++
++void ThreadStarts(PPCContext* ctx, const char* name, const uint8_t* base) {
++  if (!g_game_writes.load(std::memory_order_relaxed) || !REXCVAR_GET(memory_trail)) return;
++  std::lock_guard lock(g_mutex);
++  g_base = base;
++  for (GameThread& t : g_threads) {
++    if (t.ctx) continue;
++    t = {};
++    t.ctx = ctx;
++    t.handle = threadGetCurHandle();
++    std::strncpy(t.name, name ? name : "?", sizeof(t.name) - 1);
++    break;
++  }
++  if (g_started) return;
++  g_started = true;
++  // (torchlight : créé sur le premier cœur du masque, pour que le cœur idéal y soit ; -1 le garde ensuite)
++  const unsigned want = unsigned(REXCVAR_GET(memory_trail_cores)) & 0x7u, cores = want ? want : 0x3u;
++  if (R_FAILED(threadCreate(&g_helper, Main, nullptr, nullptr, 0x10000, 0x3B, __builtin_ctz(cores)))) {
++    REXLOG_WARN("[trail] no helper thread: the game runs without it");
++    return;
++  }
++  svcSetThreadCoreMask(g_helper.handle, -1, cores);
++  threadStart(&g_helper);
++}
++
++void GameWrites(const Fan* fans, uint32_t rows) {
++  g_fans = fans, g_fan_rows = fans ? std::min(rows, 4 * Fan::kMost) : 0;
++  g_game_writes.store(true, std::memory_order_relaxed);
++}
++
++void ThreadEnds(PPCContext* ctx) {
++  std::lock_guard lock(g_mutex);
++  for (GameThread& t : g_threads) {
++    if (t.ctx != ctx) continue;
++    std::atomic_ref<uint32_t*>(ctx->trail).store(nullptr, std::memory_order_release);  // (this thread's own: nothing is written after it)
++    if (t.trail >= 0) {
++      One& one = *g_trails[t.trail];
++      one.ctx.store(nullptr, std::memory_order_seq_cst);
++      one.follow.store(false, std::memory_order_relaxed);
++      while (one.looked.load(std::memory_order_seq_cst)) svcSleepThread(50000);  // (it has the lowest priority: not a spin)
++    }
++    t = {};
++  }
++}
++
++#else
++
++void ThreadStarts(PPCContext*, const char*, const uint8_t*) {}
++void ThreadEnds(PPCContext*) {}
++void GameWrites(const Fan*, uint32_t) {}
++
++#endif
++
++}  // namespace rex::trail

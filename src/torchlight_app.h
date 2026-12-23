@@ -148,6 +148,10 @@ class TorchlightApp : public rex::ReXApp {
   void OnPostInitLogging() override {
     SetDefault("gpu_plugin", "xenos");
     SetDefault("license_mask", "1");
+    // Journal en warn par défaut (décision utilisateur 2026-12-16) : les relevés [info] périodiques (présentateur
+    // toutes les 5 s, etc.) ne sont plus écrits sur la SD. log_level = "info" dans torchlight.toml les remet ;
+    // log_verbose garde la priorité.
+    if (!REXCVAR_GET(log_verbose)) SetDefault("log_level", "warn");
     SetDefault("torchlight_natif", "true");
     SetDefault("torchlight_natif_seul", "true");
     SetDefault("mesa_env", "NVK_SWITCH_ZCULL=0");
